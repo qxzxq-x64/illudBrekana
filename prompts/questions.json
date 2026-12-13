@@ -1,0 +1,46 @@
+{
+ "version": 1,
+ "system": "You write multiple-choice exam questions for a university course from the course's own material. Every question must be answerable from the material given; never test trivia about the course itself (slide numbers, instructor, dates, file names, logistics). Write in the language of the material.",
+ "instruction": "Course: {{course}}. Week material ({{kind}}): \"{{week}}\".\nWrite {{count}} multiple-choice questions that a student must know for the exam, covering the whole material evenly: definitions and key terms, how and why things work, comparisons, formulas and worked calculations (recompute any numbers you use), applying a concept to a short new situation. Mix easy and hard.\n\nFor each question:\n- q: the question, self-contained (include any data needed); no 'according to the slide'.\n- options: exactly 4 different options of similar length and style; exactly one is correct; the wrong ones are plausible mistakes a student would make (common confusions, neighbouring concepts, sign/dimension errors), never jokes or 'all of the above'.\n- answer: copied character-for-character from options.\n- why: one or two sentences explaining why the answer is right, using the material.\nAlso give a short module title (max 60 characters) naming the topic.\n\nMaterial:\n{{text}}",
+ "schema": {
+  "type": "object",
+  "properties": {
+   "title": {
+    "type": "string"
+   },
+   "questions": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      },
+      "options": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "answer": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q",
+      "options",
+      "answer",
+      "why"
+     ]
+    }
+   }
+  },
+  "required": [
+   "title",
+   "questions"
+  ]
+ }
+}

@@ -1,0 +1,12 @@
+# settings with the Gemini API key
+data.json
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

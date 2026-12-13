@@ -1,0 +1,10 @@
+{
+	"id": "study-pipeline",
+	"name": "Study Pipeline",
+	"version": "2.0.0",
+	"minAppVersion": "1.8.0",
+	"description": "Moodle → notes → canvases → weeks → question bank → offline drill. Gemini free API reads lectures and writes test questions within the free-tier limits.",
+	"author": "qxzxq",
+	"isDesktopOnly": true,
+	"authorUrl": "https://github.com/qxzxq-x64"
+}

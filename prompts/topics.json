@@ -1,0 +1,31 @@
+{
+ "version": 1,
+ "system": "You name weeks of a university course for file names a newcomer can understand.",
+ "instruction": "Course: {{course}} ({{kind}}). For each week below give a short topic name (2–6 words, English, Title Case, no week number, no punctuation except & and commas), based on the note titles of that week.\n\n{{text}}",
+ "schema": {
+  "type": "object",
+  "properties": {
+   "topics": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "week": {
+       "type": "string"
+      },
+      "topic": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "week",
+      "topic"
+     ]
+    }
+   }
+  },
+  "required": [
+   "topics"
+  ]
+ }
+}

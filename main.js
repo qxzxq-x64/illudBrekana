@@ -1,0 +1,961 @@
+/* Study Pipeline: Moodle -> notes -> canvases -> weeks -> question bank -> drill, in one Obsidian plugin.
+ *
+ *  Moodle      a Moodle tab inside Obsidian (webview, your own sign-in) crawls courses and downloads files
+ *  Engine      Python steps bundled in ./engine (links, local extraction + slide images, Gemini chunking,
+ *              canvas layout, week split, question bank -> offline drill)
+ *  Gemini      free-tier API: reads/format lectures into canvas notes, writes test questions, formats notes,
+ *              names weeks. A persistent queue spreads requests over the enabled models by their
+ *              RPM / TPM / RPD limits and waits for the daily reset (midnight Pacific) when quota runs out.
+ *  Obsidian    measures every canvas note's exact auto-fit height, exports canvases to PNG.
+ */
+'use strict';
+const { Plugin, ItemView, PluginSettingTab, Setting, Notice, requestUrl, TFile } = require('obsidian');
+const path = require('path');
+const fs = require('fs');
+const child = require('child_process');
+
+const SEARCH_VIEW = 'study-pipeline-search';
+let Index, SearchView;          // from search.js, loaded in onload (it needs the Obsidian API passed in)
+const MOODLE_VIEW = 'study-pipeline-moodle';
+const PANEL_VIEW = 'study-pipeline-panel';
+const STATE = '.moodlecanvas';
+const AI = STATE + '/ai';
+const TEXT_EXT = /\.[A-Za-z0-9]{1,5}$/;
+
+const DEFAULTS = {
+  moodleUrl: '',                // your Moodle, e.g. https://lms.example.edu/
+  python: 'python',
+  selected: [],                 // course ids to sync
+  geminiKey: '',
+  transport: 'auto',            // auto | interactions | generate
+  apiRevision: '2026-05-20',
+  // Free-tier numbers (AI Studio, Oct–Nov 2026). They change per project: check
+  // https://aistudio.google.com/rate-limit and edit here. 429 answers also teach the queue.
+  models: [
+    { id: 'gemini-3.5-flash-lite', role: 'bulk', rpm: 15, tpm: 250000, rpd: 500, enabled: true },
+    { id: 'gemini-3.1-flash-lite', role: 'bulk', rpm: 15, tpm: 250000, rpd: 500, enabled: true },
+    { id: 'gemini-3.8-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
+    { id: 'gemini-3.6-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
+    { id: 'gemini-4-hydrogen', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: false },
+  ],
+  roles: { read: 'quality', questions: 'quality', answer: 'quality', format: 'bulk', topics: 'bulk' },
+  autoIndex: true,              // keep the local search index (bge-m3 embeddings) up to date
+  embedPython: '',              // Python with torch + sentence-transformers (default ~/.study-pipeline/venv)
+  autoFit: true,                // fit heights + re-layout whenever Gemini notes rebuild a course
+  maxParallel: 3,
+  pagesPerChunk: 12,
+  questionsPerWeek: 25,
+  autoRead: true,               // queue Gemini reading for every synced file
+  autoQuestions: true,          // queue questions for every fully read week
+  autoTopics: true,             // queue week names for weeks without a topic
+  paused: false,
+  usage: {},                    // model -> { day, count, cooldownUntil, exhaustedDay, disabledDay }
+};
+
+// ---------------------------------------------------------------- helpers
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function san(s, limit = 90) {               // same rules as engine/studyengine/util.py
+  s = String(s || '').replace(/"/g, "'").replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim();
+  if (s.length > limit) {
+    const m = s.match(/(\.[^.]{1,5})$/);
+    s = m ? s.slice(0, limit - m[1].length).replace(/[ .]+$/, '') + m[1] : s.slice(0, limit);
+  }
+  return s.replace(/[ .]+$/, '') || '_';
+}
+function ptDay(t = Date.now()) {            // quota day (resets at midnight Pacific)
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date(t));
+}
+function nextResetMs() {
+  let t = Date.now(); const d = ptDay(t);
+  // step forward in 10-minute slices until the Pacific date changes (DST-safe, cheap)
+  let step = 10 * 60000; while (ptDay(t) === d) t += step;
+  t -= step; step = 60000; while (ptDay(t) === d) t += step;
+  return t;
+}
+function trimester(category) { const m = String(category || '').match(/(\d+)/); return m ? 'T' + m[1] : 'T0'; }
+function fill(tpl, vars) { return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] != null ? String(vars[k]) : ''); }
+function parseJson(text) {
+  let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  try { return JSON.parse(t); } catch (e) {
+    const a = t.indexOf('{'), b = t.lastIndexOf('}');
+    if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------- Moodle tab (webview)
+class MoodleView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.web = null; this.ready = null; }
+  getViewType() { return MOODLE_VIEW; }
+  getDisplayText() { return 'Moodle'; }
+  getIcon() { return 'graduation-cap'; }
+  async onOpen() {
+    const c = this.contentEl; c.empty(); c.addClass('sp-moodle');
+    const bar = c.createDiv('sp-bar');
+    const url = bar.createEl('input', { type: 'text', value: this.plugin.settings.moodleUrl });
+    bar.createEl('button', { text: '←' }).onclick = () => this.web && this.web.goBack();
+    bar.createEl('button', { text: '⟳' }).onclick = () => this.web && this.web.reload();
+    bar.createEl('button', { text: 'Go' }).onclick = () => this.web && this.web.loadURL(url.value);
+    this.status = bar.createSpan({ cls: 'sp-muted', text: '' });
+    const w = this.web = document.createElement('webview');
+    w.setAttribute('partition', 'persist:study-pipeline');
+    w.setAttribute('src', this.plugin.settings.moodleUrl || 'about:blank');
+    if (!this.plugin.settings.moodleUrl) new Notice('Study pipeline: set your Moodle URL in Settings → Study pipeline → Setup');
+    w.addClass('sp-webview');
+    c.appendChild(w);
+    this.ready = new Promise(res => w.addEventListener('dom-ready', res, { once: true }));
+    w.addEventListener('did-navigate', e => { url.value = e.url; });
+    w.addEventListener('did-stop-loading', () => this.checkSignIn());
+  }
+  async exec(code) { await this.ready; return this.web.executeJavaScript(code, true); }
+  async inject() {
+    const src = fs.readFileSync(path.join(this.plugin.dir, 'crawler.js'), 'utf8');
+    await this.exec(src);
+  }
+  async checkSignIn() {
+    try { await this.inject(); const ok = await this.exec('window.__sp.signedIn()');
+      this.status.setText(ok ? 'signed in' : 'not signed in: sign in on this page'); return ok;
+    } catch (e) { this.status.setText(''); return false; }
+  }
+}
+
+// ---------------------------------------------------------------- control panel
+class PanelView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; }
+  getViewType() { return PANEL_VIEW; }
+  getDisplayText() { return 'Study pipeline'; }
+  getIcon() { return 'workflow'; }
+  async onOpen() { this.render(); this.timer = window.setInterval(() => this.refresh(), 2000); }
+  async onClose() { window.clearInterval(this.timer); }
+  render() {
+    const p = this.plugin, c = this.contentEl; c.empty(); c.addClass('sp-panel');
+    const sec = t => { const d = c.createDiv('sp-sec'); d.createEl('h4', { text: t }); return d; };
+    const btn = (el, t, fn, tip) => { const b = el.createEl('button', { text: t }); if (tip) b.title = tip; b.onclick = () => fn(); return b; };
+
+    const m = sec('Moodle');
+    const row = m.createDiv('sp-row');
+    btn(row, 'Open Moodle tab', () => p.openMoodle());
+    btn(row, 'List courses', () => p.listCourses().then(() => this.render()));
+    const list = m.createDiv('sp-courses');
+    for (const c2 of p.courseList || []) {
+      const l = list.createEl('label');
+      const cb = l.createEl('input', { type: 'checkbox' }); cb.checked = p.settings.selected.includes(c2.id);
+      cb.onchange = () => { const s = new Set(p.settings.selected); cb.checked ? s.add(c2.id) : s.delete(c2.id); p.settings.selected = [...s]; p.saveSettings(); };
+      l.appendText(` ${c2.fullname.split(' | ')[0]} `); l.createSpan({ cls: 'sp-muted', text: c2.category });
+    }
+    if (!(p.courseList || []).length) list.createDiv({ cls: 'sp-muted', text: `Selected: ${p.settings.selected.join(', ') || 'none'} — sign in in the Moodle tab, then List courses.` });
+    const mr = m.createDiv('sp-row sp-wrap');
+    btn(mr, 'Sync selected & run everything', () => p.runAll(), 'download new files, extract, queue Gemini, build canvases, fit heights, split weeks, build drill, update search');
+    btn(mr, 'Search / ask', () => p.openSearch(), 'semantic search over the materials; ask Gemini');
+    m.createDiv({ cls: 'sp-muted', text: 'Single steps and one-time setup: Settings → Study pipeline.' });
+
+    const g = sec('Gemini');
+    this.gStat = g.createDiv('sp-gstat');
+    const r3 = g.createDiv('sp-row sp-wrap');
+    btn(r3, p.settings.paused ? 'Resume queue' : 'Pause queue', () => { p.settings.paused = !p.settings.paused; p.saveSettings(); this.render(); });
+    btn(r3, 'Retry failed', () => { p.gemini.retryFailed(); this.refresh(); });
+    btn(r3, 'Clear done', () => { p.gemini.clearDone(); this.refresh(); });
+
+    const lg = sec('Log');
+    this.logEl = lg.createEl('pre', { cls: 'sp-log' });
+    this.refresh();
+  }
+  refresh() {
+    const p = this.plugin;
+    if (this.logEl) { this.logEl.setText(p.logLines.slice(-300).join('\n')); this.logEl.scrollTop = this.logEl.scrollHeight; }
+    if (this.gStat) {
+      const st = p.gemini.stats();
+      this.gStat.empty();
+      this.gStat.createDiv({ text: `${p.settings.geminiKey ? '' : '⚠ no API key (Settings → Study pipeline). '}Queue: ${st.pending} waiting · ${st.running} running · ${st.done} done · ${st.error} failed${p.settings.paused ? ' · PAUSED' : ''}` });
+      if (st.byType) this.gStat.createDiv({ cls: 'sp-muted', text: Object.entries(st.byType).map(([k, v]) => `${k}: ${v}`).join(' · ') });
+      for (const m of st.models) {
+        const d = this.gStat.createDiv('sp-model');
+        d.createSpan({ text: m.id });
+        const bar = d.createDiv('sp-meter'); bar.createDiv({ attr: { style: `width:${Math.min(100, m.count / m.rpd * 100)}%` } });
+        d.createSpan({ cls: 'sp-muted', text: `${m.count}/${m.rpd} today · ${m.state}` });
+      }
+      if (st.wait) this.gStat.createDiv({ cls: 'sp-muted', text: st.wait });
+      const ix = p.index.stats(); if (ix.chunks) this.gStat.createDiv({ cls: 'sp-muted', text: 'Search index: ' + ix.vectors + ' / ' + ix.chunks + ' fragments embedded' });
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Gemini queue + scheduler
+class Gemini {
+  constructor(plugin) {
+    this.p = plugin; this.jobs = []; this.windows = {}; this.running = 0; this.dirty = false;
+    this.qpath = AI + '/queue.json';
+  }
+  get s() { return this.p.settings; }
+  async load() {
+    try { this.jobs = JSON.parse(await this.p.app.vault.adapter.read(this.qpath)); } catch (e) { this.jobs = []; }
+    this.jobs.forEach(j => { if (j.status === 'running') j.status = 'pending'; });
+  }
+  async save() {
+    await this.p.ensureDir(AI);
+    await this.p.app.vault.adapter.write(this.qpath, JSON.stringify(this.jobs));
+  }
+  add(type, key, payload, priority = 5, units = 1) {
+    const ex = this.jobs.find(j => j.key === key);
+    if (ex) { if (ex.status === 'error') { ex.status = 'pending'; ex.tries = 0; } return false; }
+    this.jobs.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), type, key, payload,
+      priority, units, status: 'pending', tries: 0, created: Date.now() });
+    this.dirty = true; return true;
+  }
+  retryFailed() { this.jobs.forEach(j => { if (j.status === 'error') { j.status = 'pending'; j.tries = 0; j.err = ''; } }); this.dirty = true; }
+  clearDone() { this.jobs = this.jobs.filter(j => j.status !== 'done'); this.dirty = true; }
+  use(id) {
+    const u = this.s.usage[id] = this.s.usage[id] || {};
+    if (u.day !== ptDay()) { u.day = ptDay(); u.count = 0; }
+    return u;
+  }
+  win(id) { return this.windows[id] = this.windows[id] || { starts: [], tokens: [] }; }
+  modelState(m, est = 0, units = 1) {
+    const u = this.use(m.id), now = Date.now(), w = this.win(m.id), today = ptDay();
+    if (!m.enabled) return 'off';
+    if (u.disabledDay === today) return 'not available on this key today';
+    if (u.exhaustedDay === today || u.count >= m.rpd) return 'daily limit reached';
+    if (u.count + units > m.rpd) return 'not enough left today';
+    if (u.cooldownUntil > now) return `cooling ${Math.ceil((u.cooldownUntil - now) / 1000)}s`;
+    w.starts = w.starts.filter(t => now - t < 60000); w.tokens = w.tokens.filter(x => now - x.t < 60000);
+    if (w.starts.length + units > m.rpm) return 'minute limit';
+    const gap = 60000 / m.rpm;            // spread requests evenly over the minute
+    if (w.starts.length && now - w.starts[w.starts.length - 1] < gap) return 'spacing';
+    const used = w.tokens.reduce((a, x) => a + x.n, 0);
+    if (used + est > m.tpm) return 'token limit';
+    return 'ready';
+  }
+  stats() {
+    const c = { pending: 0, running: 0, done: 0, error: 0 }, byType = {};
+    for (const j of this.jobs) { c[j.status] = (c[j.status] || 0) + 1; if (j.status === 'pending') byType[j.type] = (byType[j.type] || 0) + 1; }
+    const models = this.s.models.map(m => ({ id: m.id, rpd: m.rpd, count: this.use(m.id).count, state: this.modelState(m) }));
+    let wait = '';
+    if (c.pending && models.every(m => /daily|off|not available/.test(m.state))) {
+      wait = `All models are at their daily limit — the queue waits for the reset at ${new Date(nextResetMs()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (midnight Pacific).`;
+    }
+    return { ...c, byType: Object.keys(byType).length ? byType : null, models, wait };
+  }
+  pickModel(job, est) {
+    const embedJob = job.type === 'embed' || job.type === 'qref';
+    const role = embedJob ? 'embed' : (this.s.roles[job.type] || 'bulk');
+    const order = this.s.models.filter(m => (m.role === 'embed') === embedJob)
+      .sort((a, b) => (a.role === role ? 0 : 1) - (b.role === role ? 0 : 1));
+    return order.find(m => this.modelState(m, est, job.units || 1) === 'ready');
+  }
+  // interactive calls (search box, ask): same limits and accounting, but no queue; waits up to 45 s for a free model
+  async now(type, est, fn, units = 1) {
+    const job = { type, units };
+    let m = null;
+    for (let t = 0; t < 90 && !(m = this.pickModel(job, est)); t++) await sleep(500);
+    if (!m) throw new Error('every model is at its limit right now (see the Gemini panel)');
+    const w = this.win(m.id), t0 = Date.now(); for (let i = 0; i < units; i++) w.starts.push(t0); const tok = { t: t0, n: est }; w.tokens.push(tok);
+    this.use(m.id).count += units; this.p.saveSettings();
+    try { const r = await fn(m.id); if (r.inputTokens) tok.n = r.inputTokens; return r; }
+    catch (e) { this.handleError({ type, key: 'interactive', status: 'running', units }, m, e); throw e; }
+  }
+  async embedNow(texts) {
+    const r = await this.now('embed', Math.ceil(texts.join('').length / 3.2) + 50, id => this.embed(id, texts), texts.length);
+    return r.data.vectors;
+  }
+  async agentNow(req) {
+    const r = await this.now('answer', req.est || 8000, async id => {
+      const body = { model: id, store: false, system_instruction: req.system, input: req.input, tools: req.tools,
+        generation_config: { tool_choice: req.toolChoice || 'auto' } };
+      const j = await this.http('https://generativelanguage.googleapis.com/v1beta/interactions', body);
+      return { json: j, inputTokens: j.usage && j.usage.total_input_tokens };
+    });
+    return r.json;
+  }
+  async askNow(req) {
+    const r = await this.now('answer', req.est || 8000, id => this.call(id, req));
+    return parseJson(r.text);
+  }
+  async embed(model, texts) {
+    const j = await this.http(`https://generativelanguage.googleapis.com/v1beta/models/${model}:batchEmbedContents`,
+      { requests: texts.map(t => ({ model: 'models/' + model, content: { parts: [{ text: t }] }, output_dimensionality: 768 })) });
+    const vectors = (j.embeddings || []).map(e => e.values);
+    if (vectors.length !== texts.length) { const e = new Error(`embedding answer has ${vectors.length} of ${texts.length} vectors`); e.status = 422; throw e; }
+    return { data: { vectors }, inputTokens: j.usageMetadata && (j.usageMetadata.promptTokenCount || j.usageMetadata.totalTokenCount) };
+  }
+  tick() {
+    if (this.dirty) { this.dirty = false; this.save(); }
+    if (this.s.paused || !this.s.geminiKey) return;
+    if (this.running >= this.s.maxParallel) return;
+    const now = Date.now();
+    const pending = this.jobs.filter(j => j.status === 'pending' && !(j.notBefore > now))
+      .sort((a, b) => a.priority - b.priority || a.created - b.created);
+    for (const job of pending) {
+      if (this.running >= this.s.maxParallel) break;
+      const est = job.est || 4000;
+      const m = this.pickModel(job, est);
+      if (!m) continue;
+      this.start(job, m, est);
+    }
+  }
+  async start(job, m, est) {
+    job.status = 'running'; job.model = m.id; this.running++; this.dirty = true;
+    // reserve the slot now (synchronously), so the same tick cannot start a second request on this model
+    const w = this.win(m.id), slot = Date.now(), units = job.units || 1; for (let i = 0; i < units; i++) w.starts.push(slot);
+    const tok = { t: slot, n: est }; w.tokens.push(tok);
+    const release = () => { w.starts = w.starts.filter(t => t !== slot); w.tokens = w.tokens.filter(x => x !== tok); };
+    let counted = false, sent = false;
+    try {
+      const req = await this.p.tasks.build(job);           // {system, parts, schema, est} | {skip} | {defer}
+      if (req.skip) { release(); job.status = 'done'; job.note = req.skip; return; }
+      if (req.defer) { release(); job.status = 'pending'; job.notBefore = Date.now() + req.defer; return; }
+      const e2 = req.est || est;
+      job.est = e2;
+      if (e2 > est) {                                   // real size known now: re-check the token budget
+        tok.n = 0;
+        if (w.tokens.reduce((a, x) => a + x.n, 0) + e2 > m.tpm) { release(); job.status = 'pending'; return; }
+        tok.n = e2;
+      }
+      this.use(m.id).count += units; counted = true; this.p.saveSettings();
+      const res = req.embed ? await this.embed(m.id, req.embed) : await this.call(m.id, req, job.noSchema);
+      sent = true;
+      if (res.inputTokens) tok.n = res.inputTokens;
+      let data = res.data;
+      if (!req.embed) try { data = parseJson(res.text); } catch (e) { e.message = 'answer is not valid JSON: ' + e.message; e.answer = true; throw e; }
+      try { await this.p.tasks.finish(job, data); } catch (e) { e.answer = true; throw e; }
+      job.status = 'done'; job.err = '';
+      this.p.log(`Gemini ✓ ${job.type} ${job.key} (${m.id})`);
+    } catch (e) {
+      if (!counted) { e.local = true; release(); }
+      this.handleError(job, m, e);
+    } finally {
+      this.running--; this.dirty = true;
+    }
+  }
+  handleError(job, m, e) {
+    const u = this.use(m.id), msg = String(e && e.message || e), st = e.status || 0;
+    job.err = msg.slice(0, 300);
+    if (e.local) {                                    // failed before any request was sent
+      job.tries = (job.tries || 0) + 1; job.status = job.tries >= 3 ? 'error' : 'pending'; job.notBefore = Date.now() + 30000;
+      this.p.log(`Study pipeline: ${job.type} ${job.key}: ${msg.slice(0, 200)}`); return;
+    }
+    if (e.answer) {                                   // the model answered, but the answer was unusable
+      job.tries = (job.tries || 0) + 1; job.status = job.tries >= 3 ? 'error' : 'pending'; job.notBefore = Date.now() + 10000;
+      this.p.log(`Gemini ✗ ${job.type} ${job.key}: ${msg.slice(0, 200)}${job.status === 'error' ? ' (gave up)' : ' (will retry)'}`); return;
+    }
+    if (st === 429) {
+      u.count = Math.max(0, u.count - (job.units || 1));
+      // Google names the exhausted quota: quotaId "...PerMinute..." / "...PerDay..." (+ quotaValue = the real limit)
+      const ids = [...msg.matchAll(/"quotaId"\s*:\s*"([^"]+)"/g)].map(x => x[1]);
+      const vals = [...msg.matchAll(/"quotaValue"\s*:\s*"?(\d+)/g)].map(x => +x[1]);
+      const daily = ids.length ? ids.some(q => /PerDay/i.test(q)) : /quota_exceeded|per ?day|daily/i.test(msg);
+      ids.forEach((q, i) => {                          // learn the real free-tier limits from the answer
+        const v = vals[i]; if (!v) return;
+        if (/Requests?PerDay/i.test(q)) m.rpd = v;
+        else if (/Requests?PerMinute/i.test(q)) m.rpm = v;
+        else if (/Tokens?PerMinute/i.test(q)) m.tpm = v;
+      });
+      if (ids.length) this.p.log(`Gemini: ${m.id} quota ${ids.join(', ')}${vals.length ? ' = ' + vals.join(', ') : ''}`);
+      if (daily) { u.exhaustedDay = ptDay(); this.p.log(`Gemini: ${m.id} reached its daily limit; other models continue, then the queue waits for the reset.`); }
+      else { const d = (msg.match(/retryDelay"?\s*:\s*"?(\d+)/) || msg.match(/retry in (\d+)/i) || [])[1]; u.cooldownUntil = Date.now() + (d ? +d * 1000 + 500 : 60000); }
+      job.status = 'pending';
+    } else if (st === 403 || /limit:\s*0|not available|PERMISSION_DENIED/i.test(msg)) {
+      u.disabledDay = ptDay(); job.status = 'pending';
+      this.p.log(`Gemini: ${m.id} is not available for this key (free tier?) — skipped until tomorrow.`);
+    } else if (st === 401 || /API key not valid|API_KEY_INVALID/i.test(msg)) {
+      this.s.paused = true; job.status = 'pending';
+      new Notice('Gemini: the API key was rejected. Queue paused — check Settings → Study pipeline.');
+    } else if (st === 400 && /response_format|schema|responseSchema/i.test(msg) && !job.noSchema) {
+      job.noSchema = true; job.status = 'pending';
+    } else if (st === 404 && /model/i.test(msg)) {
+      u.disabledDay = ptDay(); job.status = 'pending';
+      this.p.log(`Gemini: model ${m.id} not found — disable or rename it in settings.`);
+    } else if (st >= 500 || st === 408) {             // overloaded / transient: not the job's fault
+      u.count = Math.max(0, u.count - (job.units || 1));
+      u.cooldownUntil = Date.now() + 30000;
+      job.overloads = (job.overloads || 0) + 1;
+      job.status = job.overloads >= 40 ? 'error' : 'pending'; job.notBefore = Date.now() + 15000;
+      if (job.overloads === 1) this.p.log(`Gemini: ${m.id} is busy (${st}); the job moves to another model.`);
+    } else {
+      job.tries = (job.tries || 0) + 1;
+      if (st === 0) u.cooldownUntil = Date.now() + 15000;
+      job.status = job.tries >= 3 ? 'error' : 'pending';
+      job.notBefore = Date.now() + 20000 * job.tries;
+      this.p.log(`Gemini ✗ ${job.type} ${job.key}: ${msg.slice(0, 200)}${job.status === 'error' ? ' (gave up)' : ' (will retry)'}`);
+    }
+    this.p.saveSettings();
+  }
+  async http(url, body) {
+    const r = await requestUrl({ url, method: 'POST', throw: false, contentType: 'application/json',
+      headers: { 'x-goog-api-key': this.s.geminiKey, 'Api-Revision': this.s.apiRevision }, body: JSON.stringify(body) });
+    if (r.status >= 300) { const e = new Error(`${r.status}: ${(r.text || '').slice(0, 8000)}`); e.status = r.status; throw e; }
+    return r.json;
+  }
+  async call(model, req, noSchema) {
+    const base = 'https://generativelanguage.googleapis.com/v1beta';
+    const t = this.s.transport;
+    const viaInteractions = async () => {
+      const body = { model, store: false, system_instruction: req.system,
+        input: req.parts.map(p => p.text != null ? { type: 'text', text: p.text } : { type: 'document', data: p.data, mime_type: p.mime }) };
+      if (!noSchema) body.response_format = { type: 'text', mime_type: 'application/json', schema: req.schema };
+      const j = await this.http(`${base}/interactions`, body);
+      if (j.status && j.status !== 'completed') { const e = new Error(`interaction ${j.status}`); e.status = 422; throw e; }
+      const steps = (j.steps || []).filter(s => s.type === 'model_output');
+      const text = steps.length ? steps[steps.length - 1].content.filter(c => c.type === 'text').map(c => c.text).join('') : '';
+      return { text, inputTokens: j.usage && j.usage.total_input_tokens };
+    };
+    const viaGenerate = async () => {
+      const body = { systemInstruction: { parts: [{ text: req.system }] },
+        contents: [{ role: 'user', parts: req.parts.map(p => p.text != null ? { text: p.text } : { inline_data: { mime_type: p.mime, data: p.data } }) }],
+        generationConfig: noSchema ? { responseMimeType: 'application/json' } : { responseMimeType: 'application/json', responseSchema: req.schema } };
+      const j = await this.http(`${base}/models/${model}:generateContent`, body);
+      const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+      return { text: parts.map(p => p.text || '').join(''), inputTokens: j.usageMetadata && j.usageMetadata.promptTokenCount };
+    };
+    if (t === 'interactions') return viaInteractions();
+    if (t === 'generate') return viaGenerate();
+    try { const r = await viaInteractions(); this.s.transport = 'interactions'; this.p.saveSettings(); return r; }
+    catch (e) {
+      if (e.status === 404 || (e.status === 400 && /interaction|unknown name|Invalid JSON payload/i.test(e.message))) {
+        const r = await viaGenerate(); this.s.transport = 'generate'; this.p.saveSettings(); return r;
+      }
+      throw e;
+    }
+  }
+  async test() {
+    const m = this.s.models.find(x => x.enabled && this.modelState(x) !== 'off');
+    if (!this.s.geminiKey) throw new Error('No API key in settings');
+    const r = await this.call(m.id, { system: 'Reply with JSON only.', parts: [{ text: 'Return {"ok": true}.' }],
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] } });
+    this.use(m.id).count++; this.p.saveSettings();
+    this.p.log(`Gemini test via ${this.s.transport} on ${m.id}: ${r.text}`);
+  }
+}
+
+// ---------------------------------------------------------------- Gemini task types
+class Tasks {
+  constructor(plugin) { this.p = plugin; this.prompts = {}; }
+  prompt(name) {
+    return this.prompts[name] = this.prompts[name] ||
+      JSON.parse(fs.readFileSync(path.join(this.p.dir, 'prompts', name + '.json'), 'utf8'));
+  }
+  async readJson(rel, dflt) { try { return JSON.parse(await this.p.app.vault.adapter.read(rel)); } catch (e) { return dflt; } }
+  async writeJson(rel, data) { await this.p.ensureDir(path.posix.dirname(rel)); await this.p.app.vault.adapter.write(rel, JSON.stringify(data, null, 1)); }
+  weekText(canvas) {
+    return canvas.nodes.filter(n => n.type === 'text').map(n => n.text.replace(/!\[\[[^\]]*\]\]/g, '').trim()).filter(Boolean).join('\n\n---\n\n');
+  }
+  async build(job) {
+    const a = this.p.app.vault.adapter, P = job.payload;
+    if (job.type === 'embed' || job.type === 'qref') return { skip: 'embeddings are local now' };
+    if (job.type === 'read') {
+      const pr = this.prompt('read');
+      const vars = { file: P.file, first: P.first, last: P.last, what: P.mime === 'application/pdf' ? 'PDF pages' : 'document' };
+      if (P.mode === 'document') {
+        const buf = Buffer.from(await a.readBinary(P.path));
+        return { system: pr.system, schema: pr.schema, est: (P.last - P.first + 1) * 600 + 1500,
+          parts: [{ data: buf.toString('base64'), mime: P.mime }, { text: fill(pr.instruction, vars) }] };
+      }
+      return { system: pr.system, schema: pr.schema, est: Math.ceil(P.text.length / 3) + 1500,
+        parts: [{ text: fill(pr.text_instruction, { ...vars, text: P.text }) }] };
+    }
+    if (job.type === 'questions') {
+      const pr = this.prompt('questions');
+      if (!(await a.exists(P.week))) return { skip: 'week file gone' };
+      const text = this.weekText(JSON.parse(await a.read(P.week))).slice(0, 120000);
+      if (text.includes('⏳ Gemini has not read')) return { defer: 30 * 60000 };   // wait until the week is read
+      return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500,
+        parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lecture' : 'practice', week: path.basename(P.week, '.json'), count: P.count, text }) }] };
+    }
+    if (job.type === 'format') {
+      const pr = this.prompt('format');
+      const text = await a.read(P.file);
+      return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 800, parts: [{ text: fill(pr.instruction, { text }) }] };
+    }
+    if (job.type === 'topics') {
+      const pr = this.prompt('topics');
+      return { system: pr.system, schema: pr.schema, est: Math.ceil(P.text.length / 3) + 800,
+        parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lectures' : 'practice', text: P.text }) }] };
+    }
+    throw new Error('unknown job type ' + job.type);
+  }
+  async finish(job, data) {
+    const P = job.payload, a = this.p.app.vault.adapter;
+    if (job.type === 'embed' || job.type === 'qref') return;
+    if (job.type === 'read') {
+      const notes = (data.notes || []).filter(n => n && (n.title || n.md));
+      if (!notes.length) throw new Error('no notes in answer');
+      await this.writeJson(`${AI}/results/${P.chunk}.json`, notes);
+      await this.assemble(P.file);
+    } else if (job.type === 'questions') {
+      const qs = (data.questions || []).map(q => ({ q: String(q.q || '').trim(), options: (q.options || []).map(o => String(o).trim()), answer: String(q.answer || '').trim(), why: String(q.why || '').trim() }))
+        .filter(q => q.q && q.options.length >= 3 && q.options.length <= 6 && q.options.includes(q.answer) && new Set(q.options).size === q.options.length);
+      if (qs.length < Math.min(5, P.count / 3)) throw new Error(`only ${qs.length} valid questions`);
+      const dir = `_bank/${P.tri}/${P.code}`;
+      if (!(await a.exists(dir + '/_subject.json'))) await this.writeJson(dir + '/_subject.json', { name: P.course, format: [] });
+      await this.writeJson(`${dir}/ai-${P.short}.json`, { title: (P.weekLabel ? P.weekLabel + ' ' : '') + (data.title || path.basename(P.week, '.json')).slice(0, 70),
+        week: P.weekNum, kind: P.kind === 'L' ? 'lecture' : 'practice', source: 'generated', model: job.model, from: [P.week], questions: qs });
+      this.p.later('drill', () => this.p.engine('drill'));
+      this.p.later('link', () => this.p.index.linkQuestions(), 20000);
+    } else if (job.type === 'format') {
+      if (!data.md || data.md.length < 0.5 * (await a.read(P.file)).length) throw new Error('formatted note is suspiciously short — kept the original');
+      await this.p.ensureDir(`${AI}/backup`);
+      await a.write(`${AI}/backup/${Date.now()}-${san(path.basename(P.file))}`, await a.read(P.file));
+      await a.write(P.file, data.md);
+    } else if (job.type === 'topics') {
+      const subs = await this.readJson(`${STATE}/subjects.json`, {});
+      const t = ((subs[P.folder] = subs[P.folder] || { code: P.code, name: P.course, topics: {} }).topics[P.kind] = subs[P.folder].topics[P.kind] || {});
+      for (const x of data.topics || []) if (x.week && x.topic && !t[x.week]) t[x.week] = san(x.topic, 60);
+      await this.writeJson(`${STATE}/subjects.json`, subs);
+      this.p.later('split', () => this.p.split());
+    }
+  }
+  // all chunks of a file read -> notes in .moodlecanvas/extract_ai.json (+ slide images from the local extraction)
+  async assemble(file) {
+    const plan = await this.readJson(`${AI}/plan.json`, {}), e = plan[file];
+    if (!e) return;
+    const parts = [];
+    for (const c of e.chunks) {
+      const r = await this.readJson(`${AI}/results/${c.id}.json`, null);
+      if (!r) return;                                   // still waiting for other chunks
+      parts.push(...r.map((n, i) => ({ ...n, page: Number.isInteger(n.page) ? n.page : c.first + i })));
+    }
+    parts.sort((x, y) => x.page - y.page);
+    const local = (await this.readJson(`${STATE}/extract.json`, {}))[file] || [];
+    const aligned = local.length === e.pages;
+    const notes = parts.map(n => {
+      let md = String(n.md || '').trim();
+      if (aligned && local[n.page - 1]) {
+        const imgs = (local[n.page - 1].md.match(/!\[\[[^\]]+\]\]/g) || []);
+        if (imgs.length) md += '\n\n' + imgs.join('\n');
+      }
+      return { title: String(n.title || '').trim() || `${path.basename(file)} · ${n.page}`, md };
+    });
+    const ai = await this.readJson(`${STATE}/extract_ai.json`, {});
+    ai[file] = notes;
+    await this.writeJson(`${STATE}/extract_ai.json`, ai);
+    this.p.log(`Gemini read ${file}: ${notes.length} notes`);
+    this.p.markDirty(file.split('/')[0]);
+  }
+}
+
+// ---------------------------------------------------------------- plugin
+module.exports = class StudyPipeline extends Plugin {
+  async onload() {
+    this.dir = path.join(this.app.vault.adapter.basePath, this.manifest.dir);
+    this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    // keep new default models/roles when the saved settings predate them
+    this.settings.roles = Object.assign({}, DEFAULTS.roles, this.settings.roles);
+    this.settings.models = this.settings.models.filter(m => m.role !== 'embed');          // embeddings are local now
+    this.logLines = []; this.timers = {}; this.dirtyCourses = new Set(); this.engineChain = Promise.resolve();
+    const sp = path.join(this.dir, 'search.js'), nreq = window.require;   // Node's require (the plugin one only knows 'obsidian')
+    delete nreq.cache[nreq.resolve(sp)];
+    ({ Index, SearchView } = nreq(sp)(require('obsidian')));
+    this.gemini = new Gemini(this); this.tasks = new Tasks(this); this.index = new Index(this);
+    await this.gemini.load();
+    this.gemini.jobs = this.gemini.jobs.filter(j => j.type !== 'embed' && j.type !== 'qref');
+    this.registerView(MOODLE_VIEW, l => new MoodleView(l, this));
+    this.registerView(PANEL_VIEW, l => new PanelView(l, this));
+    this.registerView(SEARCH_VIEW, l => new SearchView(l, this));
+    this.addRibbonIcon('workflow', 'Study pipeline', () => this.openPanel());
+    this.addRibbonIcon('search', 'Search course materials', () => this.openSearch());
+    this.addSettingTab(new SettingsTab(this.app, this));
+    this.status = this.addStatusBarItem();
+    this.registerInterval(window.setInterval(() => { this.gemini.tick(); this.updateStatus(); }, 1500));
+
+    const cmd = (id, name, fn, check) => this.addCommand({ id, name, callback: fn, checkCallback: check });
+    cmd('open-panel', 'Open panel', () => this.openPanel());
+    cmd('open-moodle', 'Open Moodle tab', () => this.openMoodle());
+    cmd('open-search', 'Search / ask the course materials', () => this.openSearch());
+    cmd('update-index', 'Update the embedding index of the materials', () => this.task('Index', () => this.index.update()));
+    cmd('link-questions', 'Link drill questions to their material', () => this.task('Link questions', () => this.index.linkQuestions()));
+    cmd('install-embeddings', 'Install the local embedding model (bge-m3: torch + sentence-transformers)', () => this.task('Install embeddings', () => this.index.install()));
+    cmd('run-all', 'Sync selected courses and run everything', () => this.runAll());
+    cmd('fit-heights', 'Fit canvas note heights in Obsidian and re-layout', () => this.task('Fit heights', () => this.fitHeights()));
+    cmd('build-drill', 'Build drill from question bank', () => this.task('Drill', () => this.engine('drill')));
+    cmd('queue-questions', 'Gemini: queue questions for every read week', () => this.task('Queue questions', () => this.queueQuestions(true)));
+    this.addCommand({ id: 'format-note', name: 'Gemini: format current note', checkCallback: c => {
+      const f = this.app.workspace.getActiveFile(); if (!f || f.extension !== 'md') return false;
+      if (!c) { this.gemini.add('format', 'format:' + f.path + ':' + Date.now(), { file: f.path }, 1); new Notice('Queued for Gemini formatting'); }
+      return true; } });
+    this.addCommand({ id: 'questions-week', name: 'Gemini: generate questions for this week file', checkCallback: c => {
+      const f = this.app.workspace.getActiveFile(); if (!f || !f.path.startsWith('Weeks/') || f.extension !== 'json') return false;
+      if (!c) this.queueQuestionsFor(f.path, true).then(n => new Notice(n ? 'Queued' : 'Could not queue this file'));
+      return true; } });
+    this.addCommand({ id: 'export-canvas', name: 'Export current canvas to PNG (verified tiles)', checkCallback: c => {
+      const v = this.app.workspace.getActiveViewOfType(ItemView);
+      if (!v || v.getViewType() !== 'canvas') return false;
+      if (!c) this.exportCanvas(v.leaf); return true; } });
+  }
+  onunload() {
+    if (this.gemini) this.gemini.save();
+    if (this.index) this.index.stopServer();
+  }
+  async saveSettings() { await this.saveData(this.settings); }
+  log(s) { const t = new Date().toLocaleTimeString(); for (const l of String(s).split('\n')) this.logLines.push(`${t} ${l}`); if (this.logLines.length > 2000) this.logLines.splice(0, 1000); console.log('[study-pipeline]', s); }
+  updateStatus() {
+    const st = this.gemini.stats();
+    const n = st.pending + st.running;
+    this.status.setText(n ? `Gemini ${st.running}▶ ${st.pending}⏳${st.wait ? ' (until reset)' : ''}${this.settings.paused ? ' ⏸' : ''}` : '');
+  }
+  async ensureDir(rel) {
+    const a = this.app.vault.adapter, parts = rel.split('/'); let cur = '';
+    for (const p of parts) { cur = cur ? cur + '/' + p : p; if (!(await a.exists(cur))) await a.mkdir(cur); }
+  }
+  later(key, fn, ms = 8000) { clearTimeout(this.timers[key]); this.timers[key] = setTimeout(() => this.task(key, fn), ms); }
+  markDirty(courseFolder) {
+    this.dirtyCourses.add(courseFolder);
+    this.later('rebuild', async () => {
+      const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+      const ids = Object.entries(man.courses).filter(([, c]) => this.dirtyCourses.has(c.name)).map(([k]) => k);
+      this.dirtyCourses.clear();
+      if (!ids.length) return;
+      await this.engine('build', ['--courses', ids.join(',')]);
+      if (this.settings.autoFit) await this.fitHeights(ids);
+      await this.split();
+      if (this.settings.autoIndex) this.later('index', () => this.index.update(), 60000);
+    }, 15000);
+  }
+  async task(name, fn) {
+    this.log(`── ${name}`);
+    try { await fn(); this.log(`── ${name}: done`); }
+    catch (e) { this.log(`── ${name}: FAILED ${e.message || e}`); new Notice(`Study pipeline: ${name} failed — see the panel log`); }
+  }
+  async openPanel() {
+    let leaf = this.app.workspace.getLeavesOfType(PANEL_VIEW)[0];
+    if (!leaf) { leaf = this.app.workspace.getRightLeaf(false); await leaf.setViewState({ type: PANEL_VIEW, active: true }); }
+    this.app.workspace.revealLeaf(leaf);
+  }
+  async openSearch() {
+    let leaf = this.app.workspace.getLeavesOfType(SEARCH_VIEW)[0];
+    if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: SEARCH_VIEW, active: true }); }
+    this.app.workspace.revealLeaf(leaf);
+  }
+  async openMoodle() {
+    let leaf = this.app.workspace.getLeavesOfType(MOODLE_VIEW)[0];
+    if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: MOODLE_VIEW, active: true }); }
+    this.app.workspace.revealLeaf(leaf);
+    return leaf.view;
+  }
+  courseArgs() { return this.settings.selected.length ? ['--courses', this.settings.selected.join(',')] : []; }
+
+  // ---------- Python engine
+  engine(step, args = []) {
+    const run = () => new Promise((resolve, reject) => {
+      const py = path.join(this.dir, 'engine', 'run.py');
+      const pr = child.spawn(this.settings.python, ['-X', 'utf8', '-u', py, step, '--vault', this.app.vault.adapter.basePath, ...args],
+        { cwd: path.join(this.dir, 'engine'), windowsHide: true, env: Object.assign({}, process.env, { PYTHONIOENCODING: 'utf-8' }) });
+      let buf = '';
+      const eat = d => { buf += d.toString('utf8'); const ls = buf.split(/\r?\n/); buf = ls.pop(); ls.forEach(l => l.trim() && !/FutureWarning|warnings\.warn/.test(l) && this.log('  ' + l)); };
+      pr.stdout.on('data', eat); pr.stderr.on('data', eat);
+      pr.on('error', e => reject(new Error(`cannot start Python (${this.settings.python}): ${e.message}`)));
+      pr.on('close', code => { if (buf.trim()) this.log('  ' + buf); code ? reject(new Error(`engine ${step} exited with ${code}`)) : resolve(); });
+    });
+    const p = this.engineChain.then(run, run);
+    this.engineChain = p.catch(() => {});
+    return p;
+  }
+
+  pipInstall() {
+    const pkgs = ['requests', 'beautifulsoup4', 'pymupdf', 'python-pptx', 'python-docx', 'pillow'];
+    return new Promise((resolve, reject) => {
+      const pr = child.spawn(this.settings.python, ['-m', 'pip', 'install', '--user', '--upgrade', ...pkgs], { windowsHide: true });
+      const eat = d => d.toString('utf8').split(/\r?\n/).forEach(l => l.trim() && !/already satisfied/i.test(l) && this.log('  ' + l));
+      pr.stdout.on('data', eat); pr.stderr.on('data', eat);
+      pr.on('error', reject);
+      pr.on('close', code => code ? reject(new Error('pip exited with ' + code)) : resolve());
+    });
+  }
+
+  // ---------- Moodle
+  async moodleView() {
+    const v = await this.openMoodle();
+    await v.ready; await sleep(500);
+    if (!(await v.checkSignIn())) throw new Error('Not signed in to Moodle: sign in in the Moodle tab, then run again.');
+    return v;
+  }
+  async listCourses() {
+    const v = await this.moodleView();
+    this.courseList = await v.exec('window.__sp.courses()');
+    this.log(`${this.courseList.length} courses: ` + this.courseList.map(c => `${c.id} ${c.fullname.split(' | ')[0]} (${c.category})`).join('; '));
+    if (!this.settings.selected.length) {               // default: the latest term
+      const cats = [...new Set(this.courseList.map(c => c.category))].sort();
+      const last = cats[cats.length - 1];
+      this.settings.selected = this.courseList.filter(c => c.category === last).map(c => c.id);
+      await this.saveSettings();
+    }
+  }
+  async crawl() {
+    const ids = this.settings.selected;
+    if (!ids.length) throw new Error('Select courses first (List courses)');
+    const v = await this.moodleView();
+    const a = this.app.vault.adapter;
+    const poll = window.setInterval(async () => { try { const l = await v.exec('window.__sp.log.splice(0)'); l.forEach(x => this.log('  ' + x)); } catch (e) {} }, 1000);
+    let data;
+    try { data = await v.exec(`window.__sp.crawl(${JSON.stringify(ids)}, false)`); }
+    finally { window.clearInterval(poll); (await v.exec('window.__sp.log.splice(0)')).forEach(x => this.log('  ' + x)); }
+    const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+    man.base = data.base;
+    let added = 0;
+    for (const [cid, c] of Object.entries(data.courses)) {
+      const cname = san(c.fullname.split(' | ')[0]);
+      for (const j of c.jobs) {
+        j.dir = `${cname}/${san(j.section)}/${san(j.name)}`;
+        await this.ensureDir(j.dir);
+        j.files = [];
+        for (const u of j.fileUrls) {
+          const name = san(decodeURIComponent(u.replace(/\/$/, '').split('/').pop()));
+          if (!TEXT_EXT.test(name)) continue;
+          const rel = `${j.dir}/${name}`;
+          if (!((await a.exists(rel)) && (await a.stat(rel)).size > 0)) {
+            try {
+              const size = await v.exec(`window.__sp.fetchFile(${JSON.stringify(u)})`);
+              const bufs = [];
+              for (let off = 0; off < size; off += 4 << 20) bufs.push(Buffer.from(await v.exec(`window.__sp.slice(${JSON.stringify(u)}, ${off}, ${4 << 20})`), 'base64'));
+              await v.exec(`window.__sp.drop(${JSON.stringify(u)})`);
+              const b = Buffer.concat(bufs);
+              await a.writeBinary(rel, b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
+              this.log(`  + ${rel}`); added++;
+            } catch (e) { this.log(`  ! download failed ${name}: ${e.message}`); continue; }
+          }
+          j.files.push(rel);
+        }
+        if (j.textMod && (j.text || j.desc || j.dates || j.ext)) {
+          const dates = (j.dates || '').split('|').map(d => d.trim()).filter(Boolean).map(d => '- ' + d).join('\n');
+          const body = [j.text || j.desc, dates, j.ext ? `<${j.ext}>` : '', `Moodle: ${j.link}`].filter(Boolean).join('\n\n');
+          await a.write(`${j.dir}/${san(j.name)}.md`, `# ${j.name}\n\n${body}\n`);
+        }
+        delete j.fileUrls; delete j.textMod; delete j.link;
+      }
+      man.courses[cid] = { fullname: c.fullname, name: cname, category: c.category, sections: c.sections, summaries: c.summaries, jobs: c.jobs };
+    }
+    await this.tasks.writeJson(`${STATE}/manifest.json`, man);
+    this.log(`downloaded ${added} new files`);
+    if (this.settings.geminiKey && this.settings.autoRead) {      // these courses are read by Gemini
+      const opts = await this.tasks.readJson(`${STATE}/options.json`, {});
+      opts.ai_courses = [...new Set([...(opts.ai_courses || []), ...ids])];
+      await this.tasks.writeJson(`${STATE}/options.json`, opts);
+    }
+  }
+
+  // ---------- Gemini queueing
+  async queueReading() {
+    await this.engine('aiprep', [...this.courseArgs(), '--pages', String(this.settings.pagesPerChunk)]);
+    const plan = await this.tasks.readJson(`${AI}/plan.json`, {});
+    const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+    const names = new Set(Object.entries(man.courses).filter(([id]) => !this.settings.selected.length || this.settings.selected.includes(id)).map(([, c]) => c.name));
+    const a = this.app.vault.adapter; let n = 0;
+    for (const [file, e] of Object.entries(plan)) {
+      if (!names.has(file.split('/')[0])) continue;
+      for (const c of e.chunks) {
+        if (await a.exists(`${AI}/results/${c.id}.json`)) continue;
+        if (this.gemini.add('read', `read:${c.id}:${e.mtime}`, { file, chunk: c.id, mode: c.mode, path: c.path, mime: c.mime, text: c.text, first: c.first, last: c.last }, 3)) n++;
+      }
+    }
+    this.log(`queued ${n} reading jobs`);
+  }
+  async split() {
+    await this.engine('split');
+    if (this.settings.geminiKey && this.settings.autoTopics) await this.queueTopics();
+    if (this.settings.geminiKey && this.settings.autoQuestions) await this.queueQuestions(false);
+  }
+  async queueTopics() {
+    const subs = await this.tasks.readJson(`${STATE}/subjects.json`, {});
+    const files = this.app.vault.getFiles().filter(f => f.extension === 'canvas' && / — (Lectures|Practice)\.canvas$/.test(f.name));
+    for (const f of files) {
+      const folder = f.path.split('/')[0], s = subs[folder]; if (!s) continue;
+      const kind = f.name.endsWith('Lectures.canvas') ? 'L' : 'P';
+      const have = (s.topics || {})[kind] || {};
+      const cv = JSON.parse(await this.app.vault.read(f));
+      const groups = cv.nodes.filter(n => n.type === 'group');
+      const lines = [];
+      for (const g of groups) {
+        const wk = (g.label || '').split(' · ')[0];
+        if (have[wk] || lines.some(l => l.startsWith(wk + ':'))) continue;
+        const inside = cv.nodes.filter(n => n.type === 'text' && n.x >= g.x && n.x < g.x + g.width && n.y >= g.y && n.y < g.y + g.height);
+        const titles = inside.map(n => (n.text.match(/^#+ (.+)$/m) || [, n.text.split('\n')[0]])[1]).slice(0, 25);
+        lines.push(`${wk}: ${titles.join(' | ')}`);
+      }
+      if (lines.length) this.gemini.add('topics', `topics:${folder}:${kind}:${lines.map(l => l.split(':')[0]).join(',')}`, { folder, kind, code: s.code, course: s.name, text: lines.join('\n') }, 4);
+    }
+  }
+  async queueQuestions(force) {
+    const a = this.app.vault.adapter, files = [];      // list from disk: split just rewrote these files
+    if (await a.exists('Weeks')) for (const d of (await a.list('Weeks')).folders) files.push(...(await a.list(d)).files.filter(f => f.endsWith('.json')));
+    let n = 0;
+    for (const f of files) { try { if (await this.queueQuestionsFor(f, force)) n++; } catch (e) { this.log('  ! ' + f + ': ' + e.message); } }
+    this.log(`queued ${n} question jobs`);
+  }
+  async queueQuestionsFor(weekPath, force) {
+    const subs = await this.tasks.readJson(`${STATE}/subjects.json`, {});
+    const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+    const opts = await this.tasks.readJson(`${STATE}/options.json`, {});
+    const base = path.basename(weekPath, '.json');
+    const m = base.match(/^([A-Za-z]+)-([LP])([0-9A-Z]+)(-[A-Z]{2})?/);
+    if (!m) return false;
+    const [, code, kind, num, lang] = m;
+    const folder = Object.keys(subs).find(k => subs[k].code === code); if (!folder) return false;
+    const entry = Object.entries(man.courses).find(([, c]) => c.name === folder);
+    if (!entry) return false;
+    const [cid, course] = entry;
+    if (!force && !(opts.ai_courses || []).includes(cid)) return false;   // only courses Gemini reads
+    const tri = trimester(course.category);
+    const short = `${code}-${kind}${num}${lang || ''}`;
+    if (!force && (await this.app.vault.adapter.exists(`_bank/${tri}/${code}/ai-${short}.json`))) return false;
+    const text = await this.app.vault.adapter.read(weekPath);
+    if (text.includes('⏳ Gemini has not read')) return false;
+    if (text.length < 1500) return false;                                   // nothing to ask about
+    const weekNum = /^\d+$/.test(num) ? +num : null;
+    return this.gemini.add('questions', `questions:${short}:${force ? Date.now() : text.length}`, { week: weekPath, tri, code, course: subs[folder].name,
+      kind, short, weekNum, weekLabel: weekNum ? `W${weekNum}` : num, count: this.settings.questionsPerWeek }, 6);
+  }
+
+  // ---------- everything
+  async runAll() {
+    await this.task('Sync & run everything', async () => {
+      await this.crawl();
+      await this.engine('links', this.courseArgs());
+      await this.engine('extract');
+      if (this.settings.geminiKey && this.settings.autoRead) await this.queueReading();
+      await this.engine('build', this.courseArgs());
+      if (this.settings.autoFit) await this.fitHeights();   // fit + re-layout
+      await this.split();
+      await this.engine('drill');
+      if (this.settings.autoIndex) await this.index.update();
+      this.log('Next: Gemini works through the queue (see the panel); each course is rebuilt and its heights refitted as its files are read.');
+    });
+  }
+
+  // measure how tall text nodes really are, in a hidden container with the canvas node markup:
+  // no tab is opened and nothing is drawn on screen; works with the window minimized.
+  async measureHidden(file, nodes, wide) {
+    const { MarkdownRenderer, Component } = require('obsidian');
+    const host = document.body.createDiv();
+    host.style.cssText = 'position:fixed;left:-30000px;top:0;visibility:hidden;pointer-events:none;';
+    host.innerHTML = '<div class="workspace-leaf-content" data-type="canvas"><div class="view-content"><div class="canvas-wrapper"><div class="canvas"></div></div></div></div>';
+    const canvasEl = host.querySelector('.canvas'), comp = new Component(), out = {};
+    comp.load();
+    try {
+      for (const n of nodes) {
+        const nd = canvasEl.createDiv('canvas-node'); nd.style.cssText = `width:${n.width}px;height:${n.height}px;`;
+        const pv = nd.createDiv('canvas-node-container').createDiv('canvas-node-content markdown-embed')
+          .createDiv('markdown-embed-content node-insert-event')
+          .createDiv('markdown-preview-view markdown-rendered node-insert-event allow-fold-headings show-indentation-guide allow-fold-lists');
+        const sz = pv.createDiv('markdown-preview-sizer markdown-preview-section');
+        await MarkdownRenderer.render(this.app, n.text, sz, file.path, comp);
+        await Promise.all([...sz.querySelectorAll('img')].map(im => im.complete ? 0 : new Promise(r => { im.onload = im.onerror = r; setTimeout(r, 6000); })));
+        let last = -1; for (let t = 0; t < 20; t++) { if (pv.scrollHeight === last) break; last = pv.scrollHeight; await sleep(30); }
+        out[n.id] = Math.ceil(pv.scrollHeight + (n.height - pv.clientHeight));
+        if (wide && pv.scrollWidth > pv.clientWidth + 1) wide.push(n.id);
+        nd.remove();
+      }
+    } finally { comp.unload(); host.remove(); }
+    return out;
+  }
+
+  // verify heights with Obsidian's own rendering (current font/theme/plugins), hidden: store corrections, re-layout.
+  // Exact for the current font, theme, plugins and Obsidian version (formulas included).
+  async verifyHeights(folders) {
+    const OUT = '_canvas-heights.json', a = this.app.vault.adapter;
+    const out = JSON.parse(await a.read(OUT).catch(() => '{}'));
+    const files = this.app.vault.getFiles().filter(f => f.extension === 'canvas' && / — (Lectures|Practice)\.canvas$/.test(f.name) && (!folders || folders.includes(f.path.split('/')[0])));
+    const touched = new Set();
+    let checked = 0, fixed = 0;
+    for (const f of files) {
+      const nodes = JSON.parse(await this.app.vault.read(f)).nodes.filter(n => n.type === 'text');
+      const need = await this.measureHidden(f, nodes);
+      let n = 0;
+      for (const node of nodes) { checked++; if (Math.abs(need[node.id] - node.height) > 2) { (out[f.path] = out[f.path] || {})[node.id] = need[node.id]; n++; } }
+      if (n) { fixed += n; touched.add(f.path.split('/')[0]); this.log(`  ${f.path}: corrected ${n} note heights`); }
+    }
+    await a.write(OUT, JSON.stringify(out));
+    this.log(`verify: checked ${checked} notes, corrected ${fixed}`);
+    if (!touched.size) return;
+    const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+    const ids = Object.entries(man.courses).filter(([, c]) => touched.has(c.name)).map(([k]) => k);
+    if (ids.length) { await this.engine('build', ['--courses', ids.join(',')]); await this.engine('split'); }
+    for (const t of touched) if (!Object.values(man.courses).some(c => c.name === t) && (await a.exists(`${t}/.moodlecanvas`))) await this.engine('local', ['--dir', t]);
+  }
+
+  // ---------- verified PNG export (tiles are checked to be fresh frames)
+  // fit heights = measure every note of the given courses in Obsidian (hidden), then re-layout
+  async fitHeights(ids) {
+    ids = ids || (this.settings.selected.length ? this.settings.selected : null);
+    const man = await this.tasks.readJson(`${STATE}/manifest.json`, { courses: {} });
+    return this.verifyHeights(Object.entries(man.courses).filter(([id]) => !ids || ids.includes(id)).map(([, c]) => c.name));
+  }
+  exportCanvas(leaf) {
+    window.__CANVAS_EXPORT_NO_AUTORUN = true;
+    if (!window.__exportCanvasVerified) (0, eval)(fs.readFileSync(path.join(this.dir, 'export-canvas.js'), 'utf8'));
+    return window.__exportCanvasVerified(leaf);
+  }
+};
+
+// ---------------------------------------------------------------- settings
+class SettingsTab extends PluginSettingTab {
+  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
+  display() {
+    const p = this.plugin, s = p.settings, c = this.containerEl; c.empty(); c.addClass('sp-settings');
+    const save = () => p.saveSettings();
+    const head = (t, d) => { const h = new Setting(c).setName(t).setHeading(); if (d) h.setDesc(d); };
+    // buttons run through the panel's task runner: progress in the panel log, a notice when done
+    const run = (name, fn) => { new Notice(`Study pipeline: ${name}…`); p.openPanel(); p.task(name, async () => { await fn(); new Notice(`Study pipeline: ${name} — done`); }); };
+    const step = (name, desc, label, fn) => new Setting(c).setName(name).setDesc(desc).addButton(b => b.setButtonText(label).onClick(() => run(name, fn)));
+    const toggle = (k, name, desc) => new Setting(c).setName(name).setDesc(desc || '').addToggle(t => t.setValue(s[k]).onChange(v => { s[k] = v; save(); }));
+
+    // ---------- setup: what has to exist before anything runs
+    head('Setup', 'One-time installs and paths. Progress shows in the panel log.');
+    new Setting(c).setName('Moodle URL').setDesc('Address of your Moodle; you sign in once in the Moodle tab.').addText(t => t.setPlaceholder('https://lms.example.edu/').setValue(s.moodleUrl).onChange(v => { s.moodleUrl = v.trim(); save(); }));
+    new Setting(c).setName('Python').setDesc('Python 3.11+ for the engine (requests, beautifulsoup4, pymupdf, python-pptx, python-docx, pillow).')
+      .addText(t => t.setValue(s.python).onChange(v => { s.python = v.trim() || 'python'; save(); }))
+      .addButton(b => b.setButtonText('Check').onClick(() => run('Check Python', () => p.engine('deps'))))
+      .addButton(b => b.setButtonText('Install packages').onClick(() => run('pip install', () => p.pipInstall())));
+    new Setting(c).setName('Local embedding model').setDesc('Python with torch (CUDA) + sentence-transformers and BAAI/bge-m3 for search. Empty path = ~/.study-pipeline/venv.')
+      .addText(t => t.setPlaceholder('~/.study-pipeline/venv/Scripts/python.exe').setValue(s.embedPython).onChange(v => { s.embedPython = v.trim(); save(); }))
+      .addButton(b => b.setButtonText('Install').onClick(() => run('Install embeddings', () => p.index.install())));
+
+    // ---------- Gemini: key, then models and limits, then how it is used
+    head('Gemini (free API)');
+    new Setting(c).setName('API key').setDesc('aistudio.google.com → Get API key. Stored in this vault’s plugin data.')
+      .addText(t => { t.inputEl.type = 'password'; t.setValue(s.geminiKey).onChange(v => { s.geminiKey = v.trim(); save(); }); })
+      .addButton(b => b.setButtonText('Test').onClick(() => run('Gemini test', () => p.gemini.test())));
+    new Setting(c).setName('API').setDesc('auto tries the Interactions API, then generateContent.').addDropdown(d => d.addOptions({ auto: 'auto', interactions: 'Interactions', generate: 'generateContent' }).setValue(s.transport).onChange(v => { s.transport = v; save(); }));
+    new Setting(c).setName('Models and free-tier limits').setDesc('Limits are per Google Cloud project and change often: compare with aistudio.google.com/rate-limit. Daily counters reset at midnight Pacific time; the queue waits for that when every model is used up.');
+    const grid = c.createDiv('setting-item sp-models-box').createDiv('sp-models');
+    for (const h of ['Model', 'RPM', 'RPD', 'TPM', 'Role', 'Today', 'On', '']) grid.createDiv({ cls: 'sp-mh', text: h });
+    s.models.forEach((m, i) => {
+      const inp = (key, w, num) => { const e = grid.createEl('input', { type: 'text' }); e.value = String(m[key]); e.style.width = w; e.onchange = () => { m[key] = num ? (+e.value || num) : e.value.trim(); save(); }; };
+      inp('id', '100%'); inp('rpm', '52px', 1); inp('rpd', '60px', 1); inp('tpm', '80px', 1000);
+      const sel = grid.createEl('select', { cls: 'dropdown' }); for (const o of ['quality', 'bulk']) sel.createEl('option', { text: o, value: o }); sel.value = m.role; sel.onchange = () => { m.role = sel.value; save(); };
+      grid.createDiv({ cls: 'sp-muted', text: String(p.gemini.use(m.id).count) });
+      const cb = grid.createEl('input', { type: 'checkbox' }); cb.checked = m.enabled; cb.onchange = () => { m.enabled = cb.checked; save(); };
+      const del = grid.createEl('button', { cls: 'clickable-icon', text: '✕' }); del.title = 'Remove'; del.onclick = () => { s.models.splice(i, 1); save(); this.display(); };
+    });
+    new Setting(c).addButton(b => b.setButtonText('Add model').onClick(() => { s.models.push({ id: 'gemini-flash-lite-latest', role: 'bulk', rpm: 10, tpm: 250000, rpd: 100, enabled: false }); save(); this.display(); }));
+    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', answer: 'Answers in search' };
+    for (const k of Object.keys(roleName).filter(k => k in DEFAULTS.roles).concat(Object.keys(DEFAULTS.roles).filter(k => !(k in roleName))))
+      new Setting(c).setName(roleName[k] || k).setDesc('Which models are tried first.').addDropdown(d => d.addOptions({ quality: 'Flash first (better)', bulk: 'Flash-Lite first (more per day)' }).setValue(s.roles[k]).onChange(v => { s.roles[k] = v; save(); }));
+    new Setting(c).setName('Parallel requests').addSlider(x => x.setLimits(1, 8, 1).setValue(s.maxParallel).setDynamicTooltip().onChange(v => { s.maxParallel = v; save(); }));
+    new Setting(c).setName('PDF pages per reading request').setDesc('Smaller = more requests, each lighter on the per-minute token limit.').addSlider(x => x.setLimits(4, 30, 1).setValue(s.pagesPerChunk).setDynamicTooltip().onChange(v => { s.pagesPerChunk = v; save(); }));
+    new Setting(c).setName('Questions per week').addSlider(x => x.setLimits(5, 60, 5).setValue(s.questionsPerWeek).setDynamicTooltip().onChange(v => { s.questionsPerWeek = v; save(); }));
+
+    // ---------- automation, in pipeline order
+    head('Automation', 'What happens on its own after a sync and as Gemini results arrive.');
+    toggle('autoRead', 'Gemini reads every synced file', 'Canvas notes show a placeholder until it does.');
+    toggle('autoFit', 'Fit note heights after a course is rebuilt', 'Obsidian measures every note as it really renders, hidden.');
+    toggle('autoTopics', 'Name weeks without a topic');
+    toggle('autoQuestions', 'Questions for every fully read week');
+    toggle('autoIndex', 'Keep the search index up to date');
+
+    // ---------- single steps, in pipeline order
+    head('Steps', 'All of these run by themselves from "Sync selected & run everything" on the panel and in the background as Gemini finishes. Use a single step to redo one part.');
+    c.createEl('div', { cls: 'sp-sub', text: 'Sources' });
+    step('Download', 'New files of the selected courses from Moodle (needs the Moodle tab signed in).', 'Run', () => p.crawl());
+    step('Links', 'Links from the course pages.', 'Run', () => p.engine('links', p.courseArgs()));
+    c.createEl('div', { cls: 'sp-sub', text: 'Reading' });
+    step('Extract', 'Slide images, page numbers and text, locally.', 'Run', () => p.engine('extract'));
+    step('Queue Gemini reading', 'Gemini reads new files and writes per-slide notes.', 'Queue', () => p.queueReading());
+    c.createEl('div', { cls: 'sp-sub', text: 'Canvases' });
+    step('Build canvases', 'Lectures / Practice canvas per course.', 'Run', () => p.engine('build', p.courseArgs()));
+    step('Fit heights', 'Obsidian measures every note as it really renders, hidden, and corrects the layout. Run after changing the font or theme.', 'Run', () => p.verifyHeights());
+    step('Split weeks', 'Per-week canvases in Weeks/.', 'Run', () => p.split());
+    c.createEl('div', { cls: 'sp-sub', text: 'Questions & drill' });
+    step('Queue questions', 'Gemini writes test questions for every lecture that has none.', 'Queue', () => p.queueQuestions(true));
+    step('Build drill', 'Rebuild the offline drill HTML from the question bank.', 'Run', () => p.engine('drill'));
+    c.createEl('div', { cls: 'sp-sub', text: 'Search' });
+    step('Update search index', 'Cut materials into fragments and embed new ones locally with bge-m3.', 'Run', () => p.index.update());
+  }
+}

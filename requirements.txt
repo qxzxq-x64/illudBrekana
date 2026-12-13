@@ -1,0 +1,7 @@
+# engine (Settings → Setup → Python → Install packages)
+requests
+beautifulsoup4
+pymupdf
+python-pptx
+python-docx
+pillow

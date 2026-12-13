@@ -1,0 +1,27 @@
+{
+ "version": 1,
+ "system": "You answer a student's question using ONLY the numbered fragments of their course materials. You never use outside knowledge to add facts. If the fragments do not contain the answer, say so plainly and point to the closest fragments. Answer in the language of the question.",
+ "instruction": "Question: {{question}}\n\nFragments from the course materials:\n\n{{context}}\n\nWrite the answer as Obsidian markdown: lead with the direct answer, then the explanation a student needs for the exam (definitions, steps, formulas in LaTeX $...$). Put the fragment number in square brackets after every claim, like [2] or [1][4]. Do not cite fragments you did not use.\nReturn JSON: answer (markdown), sources (the fragment numbers you used), found (false if the materials do not answer the question).",
+ "schema": {
+  "type": "object",
+  "properties": {
+   "answer": {
+    "type": "string"
+   },
+   "sources": {
+    "type": "array",
+    "items": {
+     "type": "integer"
+    }
+   },
+   "found": {
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "answer",
+   "sources",
+   "found"
+  ]
+ }
+}
