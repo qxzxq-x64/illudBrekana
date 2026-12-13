@@ -20,7 +20,7 @@ The plugin needs more than `main.js`, `manifest.json` and `styles.css`: it also 
 
 1. Clone the repository into your vault's plugin folder (update later with `git pull`):
    ```
-   git clone https://github.com/qxzxq-x64/study-pipeline "<your vault>/.obsidian/plugins/study-pipeline"
+   git clone https://github.com/qxzxq-x64/grin_grinder "<your vault>/.obsidian/plugins/study-pipeline"
    ```
    Or download the ZIP from GitHub and unpack it into that folder.
 2. In Obsidian, go to **Settings → Community plugins** and enable **Study Pipeline**.
