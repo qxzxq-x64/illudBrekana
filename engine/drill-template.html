@@ -155,7 +155,7 @@ const fmt=s=>{s=String(s??'');let out='',at=0;
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
 /* ---- languages: the interface, and questions that have a translation (q.tr = {ru|en: {...}}) */
 const U={
- ru:{lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',algo:'Маски и порядок шагов',review:'По ошибкам и темам (Gemini)',own:'Свои вопросы',ownS:n=>`Добавлены тобой: ${n}`,own0:'Добавляются в Obsidian, вкладка «Свои вопросы»',other:'Другое',
+ ru:{lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',algo:'Маски и порядок шагов',review:'По ошибкам и темам (Gemini)',own:'Свои вопросы',ownS:n=>`Добавлены тобой: ${n}`,own0:'Добавляются в Obsidian, вкладка Own questions',other:'Другое',
   sub:(n,m)=>`Вопросов: ${n}, модулей: ${m}. Ошибки сохраняются в этом браузере.`,week:n=>'Неделя '+n,format:'Формат экзамена',perRun:'Вопросов за прогон:',all:'Все',
   mix:'Смешанный прогон',mixS:n=>`Случайные вопросы из всех модулей предмета: ${n}`,moodle:'Из Moodle',moodleS:n=>`Вопросы из реальных тестов и квизов: ${n}`,moodle0:'Пока нет вопросов из Moodle',
   missed:'Мои ошибки',missedS:n=>`К исправлению: ${n}. Верный ответ убирает вопрос.`,missed0:'Пока пусто. Сюда попадают неверные ответы.',
@@ -168,7 +168,7 @@ const U={
   maskHint:'Выбери пропуск, затем вариант для него.',orderHint:'Нажимай шаги в правильном порядке. Повторное нажатие снимает шаг.',partial:(a,b)=>`Верно мест: ${a} из ${b}.`,order:'Правильный порядок:',
   src:'Источник: ',mat:'Материал: ',page:'стр.',cell:'ячейка',line:'строка',open:'Открыть это место в источнике',orig:'Показать оригинал',trans:'Показать перевод',
   pct:n=>n+'% верно',none:'Нет ответов',again:'Повторить ошибки',home:'К режимам',back:'← Назад',search:'Поиск по вопросу, ответу или объяснению',more:n=>`…ещё ${n}, уточните поиск`,nothing:'Ничего не найдено.'},
- en:{lecture:'Lectures',practice:'Practice',exam:'Exam / tests',vocab:'Vocabulary',grammar:'Grammar',terms:'Terms',algo:'Blanks and step order',review:'By mistakes and topics (Gemini)',own:'My own questions',ownS:n=>`Added by you: ${n}`,own0:'Add them in Obsidian, tab "Свои вопросы"',other:'Other',
+ en:{lecture:'Lectures',practice:'Practice',exam:'Exam / tests',vocab:'Vocabulary',grammar:'Grammar',terms:'Terms',algo:'Blanks and step order',review:'By mistakes and topics (Gemini)',own:'My own questions',ownS:n=>`Added by you: ${n}`,own0:'Add them in Obsidian, tab "Own questions"',other:'Other',
   sub:(n,m)=>`${n} questions in ${m} modules. Mistakes are saved in this browser.`,week:n=>'Week '+n,format:'Exam format',perRun:'Questions per run:',all:'All',
   mix:'Mixed run',mixS:n=>`${n} random questions from every module of the subject`,moodle:'From Moodle',moodleS:n=>`${n} questions from real tests and quizzes`,moodle0:'No Moodle questions yet',
   missed:'My mistakes',missedS:n=>`${n} to fix. A correct answer removes the question.`,missed0:'Empty so far. Wrong answers are collected here.',

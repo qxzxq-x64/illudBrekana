@@ -55,10 +55,10 @@ function parse(text) {
 }
 function problem(d) {
   const o = d.options.map(x => x.trim());
-  if (d.q.trim().length < 5) return 'Впиши вопрос.';
-  if (o.length < 2 || o.length > MAX) return `Нужно от 2 до ${MAX} вариантов.`;
-  if (o.some(x => !x)) return 'Есть пустой вариант: заполни его или удали.';
-  if (new Set(o.map(x => x.toLowerCase())).size !== o.length && new Set(o).size !== o.length) return 'Два варианта одинаковые.';
+  if (d.q.trim().length < 5) return 'Write the question.';
+  if (o.length < 2 || o.length > MAX) return `Give 2 to ${MAX} options.`;
+  if (o.some(x => !x)) return 'One option is empty: fill it in or remove it.';
+  if (new Set(o.map(x => x.toLowerCase())).size !== o.length && new Set(o).size !== o.length) return 'Two options are the same.';
   return '';
 }
 
@@ -89,7 +89,7 @@ class Own {
 
   // ---- OCR
   ocr(png) {
-    if (process.platform !== 'win32') return Promise.reject(new Error('распознавание работает только в Windows; текст можно вписать вручную'));
+    if (process.platform !== 'win32') return Promise.reject(new Error('text recognition works only on Windows; you can type the text instead'));
     const tmp = path.join(os.tmpdir(), `own-${Date.now()}-${Math.random().toString(36).slice(2)}.png`);
     fs.writeFileSync(tmp, png);
     return new Promise((resolve, reject) => {
@@ -99,10 +99,10 @@ class Own {
       pr.on('error', reject);
       pr.on('close', code => {
         clearTimeout(timer);
-        if (code) return reject(new Error(Buffer.concat(err).toString('utf8').trim().split('\n')[0] || 'распознавание прервано'));
+        if (code) return reject(new Error(Buffer.concat(err).toString('utf8').trim().split('\n')[0] || 'text recognition was interrupted'));
         try {
           const r = JSON.parse(Buffer.concat(out).toString('utf8'));
-          if (!Object.keys(r.results).length) throw new Error('в Windows не установлен языковой пакет для распознавания');
+          if (!Object.keys(r.results).length) throw new Error('Windows has no language pack for text recognition');
           resolve(bestText(r.results));
         } catch (e) { reject(e); }
       });
@@ -113,7 +113,7 @@ class Own {
   async add(s, d) {
     const x = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), tri: s.tri, code: s.code, course: s.name, q: d.q.trim(), options: d.options.map(o => o.trim()), status: 'waiting', at: Date.now() };
     const dup = (await this.saved(s)).some(q => q.q === x.q) || (await this.list()).some(q => q.q === x.q && q.code === x.code && q.tri === x.tri);
-    if (dup) throw new Error('такой вопрос уже есть');
+    if (dup) throw new Error('this question already exists');
     await this.change(items => { items.push(x); });
     this.p.later('own', () => this.queue(), 20000);               // several questions in a row share one request
     return x;
@@ -150,15 +150,15 @@ class Own {
     });
     if (next.length) this.p.gemini.add('solve2', 'solve2:' + next[0] + ':' + Date.now(), { ids: next, course: job.payload.course }, 1);
     if (job.type === 'solve2') {
-      if (ready.length) await this.store(ready.map(x => ({ x, answer: x.options[x.first], why: x.why, src: 'ответ Gemini, решено дважды' })));
+      if (ready.length) await this.store(ready.map(x => ({ x, answer: x.options[x.first], why: x.why, src: 'answer by Gemini, solved twice' })));
       const ask = sent.length - ready.length;
-      new this.p.Notice(`Свои вопросы: ${ready.length} добавлено в дрилл${ask ? `, ${ask} ждут твоего ответа` : ''}. Обнови страницу дрилла.`, 12000);
+      new this.p.Notice(`Own questions: ${ready.length} added to the drill${ask ? `, ${ask} waiting for your answer` : ''}. Reload the drill page.`, 12000);
     }
   }
   // the student marks the answer: Gemini was not sure, or there is no connection
   async mark(id, k) {
     const x = (await this.list()).find(x => x.id === id); if (!x) return;
-    await this.store([{ x, answer: x.options[k], why: '', src: 'ответ отмечен вручную' }]);
+    await this.store([{ x, answer: x.options[k], why: '', src: 'answer marked by hand' }]);
   }
   async store(list) {
     // LaTeX of the explanation is checked like in every other Gemini answer; the student's own text is never dropped
@@ -172,7 +172,7 @@ class Own {
     await this.change(async items => {
       for (const { x, q } of qs) {
         const it = items.find(i => i.id === x.id); if (!it) continue;                 // deleted meanwhile
-        const f = this.bankFile(x), m = await this.p.tasks.readJson(f, { title: 'Свои вопросы', week: null, kind: 'own', source: 'own', questions: [] });
+        const f = this.bankFile(x), m = await this.p.tasks.readJson(f, { title: 'Own questions', week: null, kind: 'own', source: 'own', questions: [] });
         m.questions.push(q); await this.p.tasks.writeJson(f, m); it.gone = true;
       }
     });
@@ -198,21 +198,21 @@ const OWN_VIEW = 'study-pipeline-own';
 class OwnView extends ItemView {
   constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.drafts = []; }
   getViewType() { return OWN_VIEW; }
-  getDisplayText() { return 'Свои вопросы'; }
+  getDisplayText() { return 'Own questions'; }
   getIcon() { return 'list-plus'; }
   async onOpen() {
     const c = this.contentEl, own = this.plugin.own; c.empty(); c.addClass('sp-own');
     this.subs = await own.subjects();
-    if (!this.subs.length) { c.createDiv({ text: 'Сначала нужен хотя бы один предмет в банке вопросов.' }); return; }
+    if (!this.subs.length) { c.createDiv({ text: 'The question bank needs at least one subject first.' }); return; }
     const bar = c.createDiv('sp-row sp-wrap');
-    this.sel = bar.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Предмет' } });
+    this.sel = bar.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Subject' } });
     this.subs.forEach((s, i) => this.sel.createEl('option', { value: String(i), text: `${s.code} (${s.tri})` }));
     this.sel.onchange = () => this.refresh();
     const file = c.createEl('input', { type: 'file', attr: { accept: 'image/png,image/jpeg,image/webp,image/bmp', multiple: 'true', hidden: 'true' } });
     file.onchange = async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await this.read(f); };
-    bar.createEl('button', { text: 'Выбрать фото', cls: 'mod-cta' }).onclick = () => file.click();
-    bar.createEl('button', { text: 'Вписать вручную' }).onclick = () => { this.drafts.unshift({ q: '', options: ['', '', '', ''] }); this.drawDrafts(); };
-    this.info = c.createDiv({ cls: 'sp-muted', text: 'Фото конспекта, учебника или листа с задачами: выбери, перетащи сюда или вставь Ctrl+V. Распознаётся на этом компьютере, фото не сохраняется.' });
+    bar.createEl('button', { text: 'Choose photos', cls: 'mod-cta' }).onclick = () => file.click();
+    bar.createEl('button', { text: 'Type a question' }).onclick = () => { this.drafts.unshift({ q: '', options: ['', '', '', ''] }); this.drawDrafts(); };
+    this.info = c.createDiv({ cls: 'sp-muted', text: 'Photos of your notes, a textbook or a problem sheet: choose them, drop them here or paste with Ctrl+V. The text is read on this computer and the photo is not kept.' });
     this.box = c.createDiv(); this.lists = c.createDiv();
     this.registerDomEvent(c, 'paste', e => { const f = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (f.length) { e.preventDefault(); (async () => { for (const x of f) await this.read(x); })(); } });
     this.registerDomEvent(c, 'dragover', e => e.preventDefault());
@@ -231,36 +231,36 @@ class OwnView extends ItemView {
     return Buffer.from(await (await new Promise(r => cv.toBlob(r, 'image/png'))).arrayBuffer());
   }
   async read(blob) {
-    this.info.setText('Распознаю…');
+    this.info.setText('Reading the photo…');
     try {
       const found = parse(await this.plugin.own.ocr(await this.png(blob)));
-      if (!found.length) { this.info.setText('Текст не найден. Попробуй фото ближе и ровнее.'); return; }
+      if (!found.length) { this.info.setText('No text found. Try a closer, straighter photo.'); return; }
       this.drafts.unshift(...found.map(d => ({ q: d.q, options: d.options.length ? d.options : ['', '', ''] })));
-      this.info.setText(`Найдено вопросов: ${found.length}. Сверь с фото: формулы и короткие варианты (0, 1, x) распознаются плохо.`);
+      this.info.setText(`Questions found: ${found.length}. Compare them with the photo: formulas and short options (0, 1, x) are often misread.`);
       this.drawDrafts();
-    } catch (e) { this.info.setText('Не получилось распознать: ' + e.message); }
+    } catch (e) { this.info.setText('Could not read the photo: ' + e.message); }
   }
   drawDrafts() {
     this.box.empty();
     for (const d of this.drafts) {
       const card = this.box.createDiv('sp-hit sp-draft');
-      const q = card.createEl('textarea', { attr: { rows: '3', placeholder: 'Вопрос. Формулы: \\(x^2\\)', 'aria-label': 'Вопрос' } }); q.value = d.q; q.oninput = () => { d.q = q.value; };
+      const q = card.createEl('textarea', { attr: { rows: '3', placeholder: 'Question. Formulas: \\(x^2\\)', 'aria-label': 'Question' } }); q.value = d.q; q.oninput = () => { d.q = q.value; };
       d.options.forEach((o, i) => {
         const r = card.createDiv('sp-row'); r.createSpan({ cls: 'sp-n', text: L[i] });
-        const inp = r.createEl('input', { type: 'text', attr: { 'aria-label': 'Вариант ' + L[i] } }); inp.value = o; inp.toggleClass('is-empty', !o.trim());
+        const inp = r.createEl('input', { type: 'text', attr: { 'aria-label': 'Option ' + L[i] } }); inp.value = o; inp.toggleClass('is-empty', !o.trim());
         inp.oninput = () => { d.options[i] = inp.value; inp.toggleClass('is-empty', !inp.value.trim()); };
-        r.createEl('button', { text: '×', attr: { 'aria-label': 'Удалить вариант ' + L[i] } }).onclick = () => { d.options.splice(i, 1); this.drawDrafts(); };
+        r.createEl('button', { text: '×', attr: { 'aria-label': 'Remove option ' + L[i] } }).onclick = () => { d.options.splice(i, 1); this.drawDrafts(); };
       });
       const row = card.createDiv('sp-row sp-wrap');
-      if (d.options.length < MAX) row.createEl('button', { text: '+ вариант' }).onclick = () => { d.options.push(''); this.drawDrafts(); };
+      if (d.options.length < MAX) row.createEl('button', { text: '+ option' }).onclick = () => { d.options.push(''); this.drawDrafts(); };
       const msg = createSpan({ cls: 'sp-muted' });
-      row.createEl('button', { text: 'Добавить', cls: 'mod-cta' }).onclick = async e => {
+      row.createEl('button', { text: 'Add', cls: 'mod-cta' }).onclick = async e => {
         const bad = problem(d); if (bad) { msg.setText(bad); return; }
         e.target.disabled = true;
         try { await this.plugin.own.add(this.sub(), d); this.drafts.splice(this.drafts.indexOf(d), 1); this.drawDrafts(); }
-        catch (err) { msg.setText('Не добавлено: ' + err.message); e.target.disabled = false; }
+        catch (err) { msg.setText('Not added: ' + err.message); e.target.disabled = false; }
       };
-      row.createEl('button', { text: 'Убрать' }).onclick = () => { this.drafts.splice(this.drafts.indexOf(d), 1); this.drawDrafts(); };
+      row.createEl('button', { text: 'Discard' }).onclick = () => { this.drafts.splice(this.drafts.indexOf(d), 1); this.drawDrafts(); };
       row.appendChild(msg);
     }
   }
@@ -269,17 +269,17 @@ class OwnView extends ItemView {
     if (s !== this.sub()) return;
     this.lists.empty();
     const sec = (t, n) => { if (n) this.lists.createEl('h4', { text: `${t}: ${n}` }); };
-    const del = (r, fn) => { r.createEl('button', { text: 'Удалить' }).onclick = fn; };
-    const choose = (d, x) => x.options.forEach((o, k) => { d.createEl('button', { cls: 'sp-pick', text: `${L[k]}) ${o}` }).onclick = () => own.mark(x.id, k).catch(e => new Notice('Не сохранено: ' + e.message)); });
+    const del = (r, fn) => { r.createEl('button', { text: 'Delete' }).onclick = fn; };
+    const choose = (d, x) => x.options.forEach((o, k) => { d.createEl('button', { cls: 'sp-pick', text: `${L[k]}) ${o}` }).onclick = () => own.mark(x.id, k).catch(e => new Notice('Not saved: ' + e.message)); });
     const ask = items.filter(x => x.status === 'ask'), wait = items.filter(x => x.status !== 'ask');
-    sec('Gemini не уверен, отметь верный ответ', ask.length);
+    sec('Gemini is not sure, mark the right answer', ask.length);
     for (const x of ask) { const d = this.lists.createDiv('sp-hit'); d.createDiv({ text: x.q }); choose(d, x); del(d.createDiv('sp-row'), () => own.remove(x.id)); }
-    sec('Ждут ответа Gemini', wait.length);
+    sec('Waiting for Gemini', wait.length);
     for (const x of wait) {
       const d = this.lists.createDiv('sp-hit'); d.createDiv({ text: x.q }); const r = d.createDiv('sp-row');
-      r.createEl('button', { text: 'Отметить ответ самому' }).onclick = e => { e.target.remove(); choose(d.createDiv(), x); }; del(r, () => own.remove(x.id));
+      r.createEl('button', { text: 'Mark the answer myself' }).onclick = e => { e.target.remove(); choose(d.createDiv(), x); }; del(r, () => own.remove(x.id));
     }
-    sec('В дрилле', saved.length);
+    sec('In the drill', saved.length);
     for (const q of saved) { const d = this.lists.createDiv('sp-hit'); d.createDiv({ text: q.q }); del(d.createDiv('sp-row'), () => own.removeSaved(s, q.q)); }
   }
 }

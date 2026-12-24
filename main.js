@@ -371,8 +371,8 @@ class Gemini {
       if (!(this.netNotice > Date.now() - 30 * 60000)) {
         this.netNotice = Date.now();
         this.p.log(`Gemini: no connection (${msg.slice(0, 120)}); the queue tries again every 5 minutes.`);
-        new Notice(/CERT/.test(msg) ? 'Gemini недоступен: эта сеть подменяет сертификат Google. Подключись к другой сети (например, раздай интернет с телефона), очередь продолжит сама.'
-          : 'Gemini недоступен: нет связи. Очередь продолжит сама.', 15000);
+        new Notice(/CERT/.test(msg) ? 'Gemini is unreachable: this network replaces Google\'s certificate. Connect to another network (for example a phone hotspot); the queue will continue on its own.'
+          : 'Gemini is unreachable: no connection. The queue will continue on its own.', 15000);
       }
       this.p.saveSettings(); return;
     }
@@ -589,16 +589,16 @@ class Tasks {
     const agree = (q, c = '') => q.type ? c.replace(/[^A-Z]/g, '') === asTask(q).key : c[0] === asTask(q).key;
     const qs = set.questions.filter((q, i) => agree(q, by.get(i + 1)));
     this.p.log(`self-check: ${qs.length} of ${set.questions.length} questions kept`);
-    if (!qs.length) { await a.remove(P.file); new Notice('Gemini: ни один новый вопрос не прошёл самопроверку. Попробуй запросить ещё раз.', 10000); return; }
-    if (P.beyond) for (const q of qs) { q.noref = true; q.src = 'вне лекций, общие знания Gemini'; }
+    if (!qs.length) { await a.remove(P.file); new Notice('Gemini: none of the new questions passed the self-check. Try asking again.', 10000); return; }
+    if (P.beyond) for (const q of qs) { q.noref = true; q.src = 'beyond the lectures, general knowledge of Gemini'; }
     const d = new Date(P.at), day = `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`;
-    await this.writeJson(`_bank/${P.tri}/${P.code}/gen-${P.id}.json`, { title: `${day} ${P.mode === 'missed' ? 'Ошибки' : 'Тема'}${P.beyond ? ', вне лекций' : ''}: ${set.title}`.slice(0, 100),
+    await this.writeJson(`_bank/${P.tri}/${P.code}/gen-${P.id}.json`, { title: `${day} ${P.mode === 'missed' ? 'Mistakes' : 'Topic'}${P.beyond ? ', beyond the lectures' : ''}: ${set.title}`.slice(0, 100),
       week: null, kind: 'review', source: 'generated', model: set.model, checked: job.model, topic: P.topic || undefined, questions: qs });
     await a.remove(P.file);
     await this.p.engine('drill');
     if (this.p.settings.autoTranslate) await this.p.queueTranslations();
     if (!P.beyond) this.p.later('link', () => this.p.index.linkQuestions(), 20000);
-    new Notice(`Дрилл: ${qs.length} новых вопросов по ${P.code} готовы. Обнови страницу дрилла.`, 15000);
+    new Notice(`Drill: ${qs.length} new ${P.code} questions are ready. Reload the drill page.`, 15000);
   }
   // ---- translations: _bank/<T>/<CODE>/_tr/<module>.<lang>.json, keyed by the fingerprint of the question
   async untranslated(P) {
@@ -719,9 +719,9 @@ module.exports = class StudyPipeline extends Plugin {
     this.registerView(src.SOURCE_VIEW, l => new src.SourceView(l));
     // links of the drill: obsidian://study-source?vault=…&file=…&page=…&q=… opens the exact place (see source.js)
     this.openSourceAt = p => src.openSource(this.app, p);
-    this.registerObsidianProtocolHandler('study-source', p => this.openSourceAt(p).catch(e => new Notice('Не удалось открыть источник: ' + e.message)));
+    this.registerObsidianProtocolHandler('study-source', p => this.openSourceAt(p).catch(e => new Notice('Could not open the source: ' + e.message)));
     // buttons of the drill: obsidian://study-generate?vault=…&tri=T2&code=AML&mode=missed|topic&beyond=0|1&… queues new questions
-    this.registerObsidianProtocolHandler('study-generate', p => this.queueReview(p).catch(e => new Notice('Не удалось поставить вопросы в очередь: ' + e.message)));
+    this.registerObsidianProtocolHandler('study-generate', p => this.queueReview(p).catch(e => new Notice('Could not queue the questions: ' + e.message)));
     this.gemini = new Gemini(this); this.tasks = new Tasks(this); this.index = new Index(this);
     await this.gemini.load();
     this.gemini.jobs = this.gemini.jobs.filter(j => j.type !== 'embed' && j.type !== 'qref');
@@ -729,7 +729,7 @@ module.exports = class StudyPipeline extends Plugin {
     this.registerView(PANEL_VIEW, l => new PanelView(l, this));
     this.registerView(SEARCH_VIEW, l => new SearchView(l, this));
     this.registerView(OWN_VIEW, l => new OwnView(l, this));
-    this.addRibbonIcon('list-plus', 'Свои вопросы', () => this.openOwn());
+    this.addRibbonIcon('list-plus', 'Own questions', () => this.openOwn());
     this.addRibbonIcon('workflow', 'illudBrekana', () => this.openPanel());
     this.addRibbonIcon('search', 'Search course materials', () => this.openSearch());
     this.later('own', () => this.own.queue(), 15000);          // questions added just before Obsidian was closed
@@ -980,16 +980,16 @@ module.exports = class StudyPipeline extends Plugin {
   // new questions by mistakes ("module~hash~chosen option", comma separated) or by topic; anyone can open such a link, so check everything
   async queueReview(p) {
     const tri = String(p.tri || ''), code = String(p.code || ''), mode = p.mode === 'missed' ? 'missed' : 'topic', beyond = p.beyond === '1';
-    if (!/^T\d$/.test(tri) || !/^[A-Za-z0-9]+$/.test(code) || !(await this.app.vault.adapter.exists(`_bank/${tri}/${code}`))) throw new Error('неизвестный предмет');
+    if (!/^T\d$/.test(tri) || !/^[A-Za-z0-9]+$/.test(code) || !(await this.app.vault.adapter.exists(`_bank/${tri}/${code}`))) throw new Error('unknown subject');
     const topic = String(p.topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const missed = String(p.missed || '').split(',').map(x => x.split('~')).filter(x => x.length === 3).slice(0, 12).map(([mod, hash, k]) => ({ mod, hash, chosen: /^\d+(\.\d+)*$/.test(k) ? k : '' }));
-    if (mode === 'missed' ? !missed.length : topic.length < 3) throw new Error(mode === 'missed' ? 'нет ошибок' : 'не указана тема');
-    if (this.gemini.jobs.filter(j => /^(review|check)$/.test(j.type) && /pending|running/.test(j.status)).length >= 3) throw new Error('уже ждут три запроса');
+    if (mode === 'missed' ? !missed.length : topic.length < 3) throw new Error(mode === 'missed' ? 'no mistakes' : 'no topic given');
+    if (this.gemini.jobs.filter(j => /^(review|check)$/.test(j.type) && /pending|running/.test(j.status)).length >= 3) throw new Error('three requests are already waiting');
     const at = Date.now(), id = at.toString(36), subj = await this.tasks.readJson(`_bank/${tri}/${code}/_subject.json`, {});
     const count = Math.min(20, Math.max(5, +p.count || 10));
     this.gemini.add('review', `review:${id}`, { id, at, tri, code, course: subj.name || code, mode, beyond, topic: mode === 'topic' ? topic : '', missed: mode === 'missed' ? missed : [], count }, 1);
     this.log(`queued ${count} new ${code} questions (${mode === 'missed' ? missed.length + ' mistakes' : topic}${beyond ? ', beyond the lectures' : ''})`);
-    new Notice(!this.settings.geminiKey ? 'В очереди, но не задан ключ Gemini (Settings → illudBrekana).' : this.settings.paused ? 'В очереди, но очередь Gemini на паузе.' : `Gemini пишет ${count} вопросов по ${code}. Obsidian сообщит, когда они будут готовы.`, 8000);
+    new Notice(!this.settings.geminiKey ? 'Queued, but the Gemini key is not set (Settings → illudBrekana).' : this.settings.paused ? 'Queued, but the Gemini queue is paused.' : `Gemini is writing ${count} questions for ${code}. Obsidian will tell you when they are ready.`, 8000);
     return id;
   }
   async queueQuestions(force) {

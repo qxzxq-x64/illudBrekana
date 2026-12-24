@@ -77,14 +77,14 @@ class SourceView extends ItemView {
     const run = this.run = {}, nb = /\.ipynb$/i.test(file);
     const bar = root.createDiv('sp-src-bar');
     bar.createSpan({ cls: 'sp-src-name', text: file.split('/').pop() });
-    bar.createEl('button', { text: 'Открыть файл в программе' }).onclick = () => this.app.openWithDefaultApp(file);
+    bar.createEl('button', { text: 'Open the file in its app' }).onclick = () => this.app.openWithDefaultApp(file);
     const body = root.createDiv('sp-src-body markdown-rendered'); let parts;
-    try { parts = await this.parts(); } catch (e) { body.setText('Не удалось прочитать файл: ' + e.message); return; }
-    if (!parts.length) { body.setText('Текст этого файла ещё не извлечён. Откройте его в программе.'); return; }
+    try { parts = await this.parts(); } catch (e) { body.setText('Could not read the file: ' + e.message); return; }
+    if (!parts.length) { body.setText('The text of this file has not been extracted yet. Open it in its app.'); return; }
     let target = null;
     for (const p of parts) {
       const d = body.createDiv('sp-src-part' + (p.n === at ? ' is-target' : ''));
-      d.createDiv({ cls: 'sp-src-n', text: (nb ? 'Ячейка ' : '') + p.n });
+      d.createDiv({ cls: 'sp-src-n', text: (nb ? 'Cell ' : '') + p.n });
       const c = d.createDiv('sp-src-c');
       if (p.code) c.createEl('pre').createEl('code', { text: p.text });
       else await MarkdownRenderer.render(this.app, p.text, c, file, this);
@@ -133,7 +133,7 @@ async function openCanvas(app, leaf, f, q) {
 
 async function open(app, p) {
   const f = app.vault.getAbstractFileByPath(obsidian.normalizePath(String(p.file || '')));
-  if (!(f instanceof TFile)) { new Notice('Источник не найден: ' + (p.file || '')); return { found: false }; }
+  if (!(f instanceof TFile)) { new Notice('Source not found: ' + (p.file || '')); return { found: false }; }
   const page = parseInt(p.page, 10) || 0, cell = parseInt(p.cell, 10) || 0, q = String(p.q || '').slice(0, 600);
   let leaf, res;
   if (f.extension === 'pdf') { leaf = leafFor(app, 'pdf', f.path); app.workspace.revealLeaf(leaf); res = await openPdf(app, leaf, f, page, q); }
