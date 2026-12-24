@@ -5,18 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <style>
-/* Offline drill built from the modular question bank (_bank/). No network requests. */
+/* Offline drill built from the modular question bank (_bank/). No network requests: formulas are SVG rendered at build time. */
 :root{
   --bg:#eef1f6; --paper:#ffffff; --ink:#18213a; --muted:#5b6580; --line:#d5dbe7;
   --accent:#2747d6; --accent-soft:#e3e8fc;
-  --good:#167a4a; --good-soft:#dff3e8; --bad:#b4263c; --bad-soft:#fbe4e8;
+  --good:#167a4a; --good-soft:#dff3e8; --bad:#b4263c; --bad-soft:#fbe4e8; --mark:#ffe58a;
   --f-display:"Bricolage Grotesque","Segoe UI",system-ui,sans-serif;
   --f-body:"IBM Plex Sans","Segoe UI",system-ui,sans-serif;
   --f-mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
 }
 @media (prefers-color-scheme:dark){:root{
   --bg:#0f1424; --paper:#171e33; --ink:#e6e9f3; --muted:#9aa3bd; --line:#2a3350;
-  --accent:#8ea2ff; --accent-soft:#232d55; --good:#5fd39a; --good-soft:#143326; --bad:#ff8597; --bad-soft:#3a1822; color-scheme:dark}}
+  --accent:#8ea2ff; --accent-soft:#232d55; --good:#5fd39a; --good-soft:#143326; --bad:#ff8597; --bad-soft:#3a1822; --mark:#5c4a12; color-scheme:dark}}
 *{box-sizing:border-box}
 body{background:var(--bg);color:var(--ink);font:16px/1.55 var(--f-body);margin:0;padding:28px 16px 56px}
 .wrap{max-width:760px;margin:0 auto;display:grid;gap:20px}
@@ -50,7 +50,7 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outlin
 .count{font:500 13px var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
 .qtext{font-size:clamp(18px,2.6vw,21px);line-height:1.45;margin:0 0 18px;white-space:pre-wrap}
 .opts{display:grid;gap:10px}
-.opt{display:grid;grid-template-columns:28px 1fr;gap:12px;align-items:start;text-align:left;width:100%;background:transparent;border:1.5px solid var(--line);border-radius:9px;padding:11px 14px}
+.opt{display:grid;grid-template-columns:28px minmax(0,1fr);gap:12px;align-items:start;text-align:left;width:100%;background:transparent;border:1.5px solid var(--line);border-radius:9px;padding:11px 14px}
 .opt:hover:not(:disabled){border-color:var(--accent)}
 .opt .k{font:500 13px var(--f-mono);width:26px;height:26px;border-radius:6px;display:grid;place-items:center;background:var(--bg);color:var(--muted)}
 .opt:disabled{cursor:default}
@@ -86,10 +86,20 @@ input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid 
 .link{background:none;border:0;color:var(--accent);font-weight:600;padding:0}
 .mat{margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:14px}
 .mat summary{cursor:pointer;font-weight:600}
-.matx{white-space:pre-wrap;margin:8px 0;color:var(--muted);max-height:260px;overflow:auto}
+.matx{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0;color:var(--muted);max-height:260px;overflow:auto}
+.matx.code{font:13px/1.5 var(--f-mono)}
+.matx mark{background:var(--mark);color:var(--ink);border-radius:3px;padding:1px 2px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.opt>span:last-child,.word,.rv{min-width:0;overflow-wrap:anywhere}
+/* formulas: every piece is one <svg>; long inline ones may wrap between pieces */
+.m{font-size:1.06em;white-space:normal}
+.nb{white-space:nowrap}
+.m svg{overflow:visible;display:inline-block}
+.m.d{display:block;text-align:center;margin:.5em 0;overflow-x:auto;overflow-y:hidden}
+.m.w{display:inline-block;max-width:100%;overflow-x:auto;overflow-y:hidden;vertical-align:middle}
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>__GLYPHS__</defs></svg>
 <div class="wrap">
   <header>
     <div class="eyebrow" id="eyebrow"></div>
@@ -103,8 +113,28 @@ input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid 
 <script>
 /* BANK = {trimesters:{T2:{label, subjects:{CODE:{name, format:[[n,text,pts]], modules:[{id,title,week,kind,source,questions:[...]}]}}}}} */
 const BANK = __BANK__;
+/* MATH = {"I"|"D" + tex: [svg html, readable text]}; the text of a question keeps its LaTeX in \( \) or \[ \] */
+const MATH = __MATH__;
 const ls={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// text with formulas -> html; anything outside \( \) and \[ \] is escaped as is ($, code and < > are never touched)
+const TEX=/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g;
+const nb=h=>`<span class="nb">${h}</span>`;
+const fmt=s=>{s=String(s??'');let out='',at=0;
+  for(const x of s.matchAll(TEX)){const d=x[1]==null,f=MATH[(d?'D':'I')+(d?x[2]:x[1])];
+    let h=f?f[0]:`<code>${esc(d?x[2]:x[1])}</code>`, pre='', post='', text=s.slice(at,x.index); at=x.index+x[0].length;
+    // a bracket before a formula and a comma after it stay on its line: they are glued to the first and the last piece
+    if(!d&&!(f&&f[2])){
+      pre=(/[(\[«“„"]+$/.exec(text)||[''])[0]; text=text.slice(0,text.length-pre.length);
+      post=(/^[,.;:?!)\]»”"%…]+/.exec(s.slice(at))||[''])[0]; at+=post.length;
+      const i=f?h.indexOf('</svg>')+6:h.length, j=f?h.lastIndexOf('<svg'):0;
+      if(pre||post) h=j<i?nb(esc(pre)+h+esc(post)):(pre?nb(esc(pre)+h.slice(0,i)):h.slice(0,i))+h.slice(i,j)+(post?nb(h.slice(j)+esc(post)):h.slice(j));
+    }
+    out+=esc(text)+(f?`<span class="m${d?' d':f[2]?' w':''}" role="img" aria-label="${esc(pre+f[1]+post)}">${h}</span>`:h);}
+  return out+esc(s.slice(at))};
+// what search sees: the readable form (θ, W₁), the same without sub/superscripts (W1) and the LaTeX itself
+const plain=s=>String(s??'').replace(TEX,(_,a,b)=>(MATH[(a==null?'D':'I')+(a??b)]||[0,a??b])[1]);
+const hay=q=>q.hay??=(t=>{const p=plain(t);return (p+' '+p.normalize('NFKC')+(p===t?'':' '+t)).toLowerCase()})(q.q+' '+q.answer+' '+(q.why||''));
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
 const L='ABCDEFGH';
 const KIND={lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',other:'Другое'};
@@ -182,8 +212,8 @@ function ask(){
   app.innerHTML=`<section class="panel">
     <div class="qhead"><span class="chip">${esc(KIND[q.mod.kind]||q.mod.kind||'')}</span><span class="count">${esc(q.mod.title)} · ${run.i+1} / ${run.qs.length}</span></div>
     <div class="bar" style="margin-bottom:18px"><i style="width:${run.i/run.qs.length*100}%"></i></div>
-    <p class="qtext">${q.star?'<span class="star" title="Вопрос из Moodle">★</span> ':''}${esc(q.q)}</p>
-    <div class="opts">${opts.map((o,k)=>`<button class="opt" data-k="${k}"><span class="k">${L[k]}</span><span>${esc(o)}</span></button>`).join('')}</div>
+    <p class="qtext">${q.star?'<span class="star" title="Вопрос из Moodle">★</span> ':''}${fmt(q.q)}</p>
+    <div class="opts">${opts.map((o,k)=>`<button class="opt" data-k="${k}"><span class="k">${L[k]}</span><span>${fmt(o)}</span></button>`).join('')}</div>
     <div id="fb"></div>
     <div class="row"><span class="hint">Клавиши: A–D или 1–4, затем Enter</span><button class="btn" id="quit">Закончить</button><button class="btn main" id="next" hidden>${run.i+1<run.qs.length?'Дальше':'Результат'}</button></div>
   </section>`;
@@ -194,9 +224,12 @@ function ask(){
 
 function matBlock(q){
   const r=q.ref; if(!r) return '';
-  const name=r.file.split('/').pop()+(r.page?` · стр. ${r.page}`:'');
-  const uri=BANK.vault&&!/^https?:/.test(r.file)?`obsidian://open?vault=${encodeURIComponent(BANK.vault)}&file=${encodeURIComponent(r.file)}`:(/^https?:/.test(r.file)?r.file:'');
-  return `<details class="mat"><summary>📖 Материал: ${esc(r.title||name)} <span class="count">${esc(name)}</span></summary><div class="matx">${esc(r.snippet)}${r.snippet.length>=700?' …':''}</div>${uri?`<a class="link" href="${esc(uri)}">Открыть источник</a>`:''}</details>`;
+  const name=r.file.split('/').pop()+(r.page?` · стр. ${r.page}`:r.cell?` · ячейка ${r.cell}`:r.line?` · строка ${r.line}`:'');
+  // the plugin's own link: it opens the page / cell / line and highlights the quote
+  const at=['page','cell','line'].filter(k=>r[k]).map(k=>`&${k}=${r[k]}`).join('');
+  const uri=/^https?:/.test(r.file)?r.file:BANK.vault?`obsidian://study-source?vault=${encodeURIComponent(BANK.vault)}&file=${encodeURIComponent(r.file)}${at}${r.quote?'&q='+encodeURIComponent((r.find||r.quote).slice(0,400)):''}`:'';
+  const text=r.quote?`${r.before?'… '+esc(r.before)+(r.code?'\n':' '):''}<mark>${esc(r.quote)}</mark>${r.after?(r.code?'\n':' ')+esc(r.after)+' …':''}`:r.snippet?esc(r.snippet)+(r.snippet.length>=700?' …':''):'';
+  return `<details class="mat"${r.quote?' open':''}><summary>📖 Материал: ${r.title?`${esc(r.title)} <span class="count">${esc(name)}</span>`:esc(name)}</summary>${text?`<div class="matx${r.code?' code':''}">${text}</div>`:''}${uri?`<a class="link" href="${esc(uri)}">Открыть это место в источнике</a>`:''}</details>`;
 }
 function pick(k){
   const c=run.cur; if(c.done) return; c.done=true;
@@ -205,7 +238,7 @@ function pick(k){
   ok?ms.delete(c.q.id):ms.add(c.q.id); ls.set(MK(),[...ms]);
   app.querySelectorAll('.opt').forEach((b,i)=>{b.disabled=true;
     if(c.opts[i]===c.q.answer) b.classList.add('right'); else if(i===k) b.classList.add('wrong');});
-  document.getElementById('fb').innerHTML=`<div class="why"><strong>${ok?'Верно.':'Ответ: '+esc(c.q.answer)}</strong>${esc(c.q.why||'')}${c.q.src?`<span class="src">Источник: ${esc(c.q.src)}</span>`:''}</div>${matBlock(c.q)}`;
+  document.getElementById('fb').innerHTML=`<div class="why"><strong>${ok?'Верно.':'Ответ: '+fmt(c.q.answer)}</strong>${fmt(c.q.why||'')}${c.q.src?`<span class="src">Источник: ${esc(c.q.src)}</span>`:''}</div>${matBlock(c.q)}`;
   const n=document.getElementById('next'); n.hidden=false; n.focus();
 }
 function next(){ run.i++; run.i<run.qs.length?ask():finish(); }
@@ -217,7 +250,7 @@ function finish(){
     <div class="score">${right}<small> / ${a.length}</small></div>
     <p class="sub">${a.length?Math.round(right/a.length*100)+'% верно':'Нет ответов'}</p>
     <div class="row" style="justify-content:flex-start">${wrong.length?'<button class="btn main" id="again">Повторить ошибки</button>':''}<button class="btn" id="home">К режимам</button></div>
-    ${wrong.length?`<div class="review">${wrong.map(x=>`<div class="rv"><div>${esc(x.q.q)}</div><div><span class="y">${esc(x.chosen)}</span> → <span class="a">${esc(x.q.answer)}</span></div><div class="w">${esc(x.q.why||'')}</div></div>`).join('')}</div>`:''}
+    ${wrong.length?`<div class="review">${wrong.map(x=>`<div class="rv"><div>${fmt(x.q.q)}</div><div><span class="y">${fmt(x.chosen)}</span> → <span class="a">${fmt(x.q.answer)}</span></div><div class="w">${fmt(x.q.why||'')}</div></div>`).join('')}</div>`:''}
   </section>`;
   document.getElementById('home').onclick=home;
   const ag=document.getElementById('again'); if(ag) ag.onclick=()=>begin('retry',shuffle(wrong.map(x=>x.q)));
@@ -228,8 +261,8 @@ function gloss(){
   const qs=all().slice().sort((a,b)=>a.mod.title.localeCompare(b.mod.title));
   app.innerHTML=`<section class="panel"><div class="qhead"><div class="eyebrow">Шпаргалка · ${qs.length}</div><button class="link" id="home">← Назад</button></div>
     <input type="search" id="wq" placeholder="Поиск по вопросу, ответу или объяснению"><div class="words" id="wl"></div></section>`;
-  const draw=f=>{const r=qs.filter(q=>(q.q+' '+q.answer+' '+(q.why||'')).toLowerCase().includes(f));
-    document.getElementById('wl').innerHTML=r.slice(0,400).map(q=>`<div class="word"><div class="count">${esc(q.mod.title)}</div><div>${esc(q.q)}</div><div><b>${esc(q.answer)}</b>${q.why?' — '+esc(q.why):''}</div></div>`).join('')+(r.length>400?`<p class="sub">…ещё ${r.length-400}, уточните поиск</p>`:'')||'<p class="sub">Ничего не найдено.</p>'};
+  const draw=f=>{const r=qs.filter(q=>hay(q).includes(f));
+    document.getElementById('wl').innerHTML=r.slice(0,400).map(q=>`<div class="word"><div class="count">${esc(q.mod.title)}</div><div>${fmt(q.q)}</div><div><b>${fmt(q.answer)}</b>${q.why?' — '+fmt(q.why):''}</div></div>`).join('')+(r.length>400?`<p class="sub">…ещё ${r.length-400}, уточните поиск</p>`:'')||'<p class="sub">Ничего не найдено.</p>'};
   draw('');
   document.getElementById('wq').oninput=e=>draw(e.target.value.toLowerCase().trim());
   document.getElementById('home').onclick=home;

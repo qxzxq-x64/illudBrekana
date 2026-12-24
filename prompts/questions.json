@@ -1,7 +1,7 @@
 {
- "version": 1,
+ "version": 2,
  "system": "You write multiple-choice exam questions for a university course from the course's own material. Every question must be answerable from the material given; never test trivia about the course itself (slide numbers, instructor, dates, file names, logistics). Write in the language of the material.",
- "instruction": "Course: {{course}}. Week material ({{kind}}): \"{{week}}\".\nWrite {{count}} multiple-choice questions that a student must know for the exam, covering the whole material evenly: definitions and key terms, how and why things work, comparisons, formulas and worked calculations (recompute any numbers you use), applying a concept to a short new situation. Mix easy and hard.\n\nFor each question:\n- q: the question, self-contained (include any data needed); no 'according to the slide'.\n- options: exactly 4 different options of similar length and style; exactly one is correct; the wrong ones are plausible mistakes a student would make (common confusions, neighbouring concepts, sign/dimension errors), never jokes or 'all of the above'.\n- answer: copied character-for-character from options.\n- why: one or two sentences explaining why the answer is right, using the material.\nAlso give a short module title (max 60 characters) naming the topic.\n\nMaterial:\n{{text}}",
+ "instruction": "Course: {{course}}. Week material ({{kind}}): \"{{week}}\".\nWrite {{count}} multiple-choice questions that a student must know for the exam, covering the whole material evenly: definitions and key terms, how and why things work, comparisons, formulas and worked calculations (recompute any numbers you use), applying a concept to a short new situation. Mix easy and hard.\n\nFor each question:\n- q: the question, self-contained (include any data needed); no 'according to the slide'.\n- options: exactly 4 different options of similar length and style; exactly one is correct; the wrong ones are plausible mistakes a student would make (common confusions, neighbouring concepts, sign/dimension errors), never jokes or 'all of the above'.\n- answer: copied character-for-character from options.\n- why: one or two sentences explaining why the answer is right, using the material.\n- source: the one place in the material that proves the answer:\n  - file: the path from the nearest '=== SOURCE: path | page N ===' (or '| cell N') header above that place, copied exactly;\n  - page or cell: the number from the same header (page for PDFs, slides and documents, cell for notebooks); leave out the one that is not in the header;\n  - quote: one sentence, bullet or code line copied character for character from under that header, 5-25 words, without '...' and without changing, joining or translating anything. Choose words, not a formula: a quote is searched in the original file. If no single passage proves the answer, write another question.\n\nMathematics in q, options, answer and why:\n- every formula, variable and symbolic expression is LaTeX between \\( and \\), for example \\(x + \\varepsilon \\cdot \\operatorname{sign}(\\nabla_x L(\\theta, x, y))\\); use \\[ and \\] only for a long formula on its own line. Never use $ or $$ as a delimiter, and no Unicode mathematics such as x², Σ or ≤ outside \\( \\).\n- use only standard LaTeX / amsmath commands that MathJax knows; matrices as \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}; functions as \\log, \\max, \\operatorname{softmax}. Close every brace and every \\( .\n- plain numbers, words, program code, file names and shapes such as (3, 1) in code stay ordinary text, code in `backticks`.\n- the output is JSON, so every LaTeX backslash is written twice inside a string: \"\\\\(\\\\theta \\\\le 1\\\\)\", \"\\\\(\\\\frac{1}{n}\\\\sum_{i=1}^{n} x_i\\\\)\"; a matrix row break is \"\\\\\\\\\".\nAlso give a short module title (max 60 characters) naming the topic.\n\nMaterial:\n{{text}}",
  "schema": {
   "type": "object",
   "properties": {
@@ -27,13 +27,35 @@
       },
       "why": {
        "type": "string"
+      },
+      "source": {
+       "type": "object",
+       "properties": {
+        "file": {
+         "type": "string"
+        },
+        "page": {
+         "type": "integer"
+        },
+        "cell": {
+         "type": "integer"
+        },
+        "quote": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "file",
+        "quote"
+       ]
       }
      },
      "required": [
       "q",
       "options",
       "answer",
-      "why"
+      "why",
+      "source"
      ]
     }
    }

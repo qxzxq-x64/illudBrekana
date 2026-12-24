@@ -16,9 +16,13 @@ Module file
       {"q": "...", "options": ["...", "..."], "answer": "...", "why": "...",
        "star": true,      optional: appeared in a Moodle test (defaults to source == moodle)
        "keep": true,      optional: do not shuffle options (e.g. "All of the above")
-       "src": "..."}      optional: where the answer comes from
+       "src": "...",      optional: where the answer comes from
+       "ref": {...}}      optional: exact place in the course material, filled by the "locate" step (see locate.py)
     ]
   }
+
+Formulas in q, options, answer and why are LaTeX between \\( \\) (inline) or \\[ \\] (display); see mathtext.py. In JSON every
+LaTeX backslash is written twice: "\\\\(\\\\theta \\\\le 1\\\\)". A plain $ is just a dollar sign.
 
 Adding a module = dropping a JSON file in a subject folder and re-running this script.
 
@@ -27,6 +31,8 @@ Usage
   python engine/run.py drill --vault <vault> --check    validate only
 """
 import argparse, glob, json, os, re, sys
+
+from . import mathtext
 
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE = os.path.join(ENGINE, 'drill-template.html')
@@ -40,7 +46,25 @@ KINDS = {'lecture', 'practice', 'exam', 'vocab', 'grammar', 'terms', 'other'}
 
 
 def norm(s):
-    return re.sub(r'\s+', ' ', str(s)).strip().lower()
+    # case matters inside formulas: \\Delta is not \\delta, W is not w
+    parts = re.split(r'(\\\(.+?\\\)|\\\[.+?\\\])', str(s))
+    return re.sub(r'\s+', ' ', ''.join(p if i % 2 else p.lower() for i, p in enumerate(parts))).strip()
+
+
+def readable(ref):
+    """$formulas$ of a notebook or a note as plain text for the drill; 'find' = the longest piece without a formula,
+    because a rendered formula has no text the link could search for"""
+    tex = re.compile(r'\$\$?(?=\S)([^$]+?)(?<=\S)\$\$?(?!\d)')
+    if ref.get('code') or ref['file'].endswith('.pdf') or not any(tex.search(ref.get(k, '')) for k in ('quote', 'before', 'after')):
+        return ref
+    out = dict(ref)
+    parts = tex.split(ref.get('quote', ''))[::2]
+    if len(parts) > 1 and len(max(parts, key=len).strip()) >= 12:
+        out['find'] = max(parts, key=len).strip()
+    for k in ('quote', 'before', 'after'):
+        if k in out:
+            out[k] = tex.sub(lambda m: mathtext.plain_tex(m.group(1)), out[k])
+    return out
 
 
 def load_module(path, problems):
@@ -62,6 +86,9 @@ def load_module(path, problems):
             problems.append(f'{where}: missing q or answer'); continue
         if len(opts) < 2 or len(opts) > 8:
             problems.append(f'{where}: needs 2–8 options'); continue
+        bad = [b for s in [q['q'], q.get('why', ''), *opts] for b in mathtext.lint(s)]
+        if bad:
+            problems.append(f'{where}: {bad[0]}')
         if q['answer'] not in opts:
             problems.append(f'{where}: answer is not one of the options'); continue
         if len({norm(o) for o in opts}) != len(opts):
@@ -76,6 +103,8 @@ def load_module(path, problems):
         for k in ('keep', 'src', 'ref'):
             if q.get(k):
                 out[k] = q[k]
+        if out.get('ref'):
+            out['ref'] = readable(out['ref'])
         good.append(out)
     mid = os.path.splitext(rel)[0]
     return {'id': mid, 'title': m['title'], 'week': m.get('week'), 'kind': m['kind'],
@@ -115,10 +144,39 @@ def collect(problems):
     return bank
 
 
-def render(bank, title):
+def formulas(bank):
+    """{(tex, display): 'module qN' of its first use}"""
+    out = {}
+    for td in bank['trimesters'].values():
+        for s in td['subjects'].values():
+            for m in s['modules']:
+                for i, q in enumerate(m['questions']):
+                    for t in [q['q'], q['why'], *q['options']]:
+                        for f in mathtext.spans(t):
+                            out.setdefault(f, f'{m["id"]} q{i + 1}')
+    return out
+
+
+def render(bank, title, math, glyphs):
     tpl = open(TEMPLATE, encoding='utf-8').read()
-    data = json.dumps(bank, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
-    return tpl.replace('__TITLE__', title).replace('__BANK__', data)
+    js = lambda x: json.dumps(x, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')
+    used = {}
+    for t, d in formulas(bank):
+        h = (math.get(('D' if d else 'I') + t) or {}).get('h')
+        if h:
+            wide = max(float(w) for w in re.findall(r'width:([\d.]+)em', h)) > 15        # a piece that may not fit a phone: scrolls
+            used[('D' if d else 'I') + t] = [h, mathtext.plain_tex(t)] + ([1] if wide else [])
+    ids = sorted({g for v in used.values() for g in re.findall(r'href="#(g\w+)"', v[0])})
+    fill = {'__TITLE__': title, '__BANK__': js(bank), '__MATH__': js(used),
+            '__GLYPHS__': ''.join(f'<path id="{g}" d="{glyphs[g]}"/>' for g in ids)}
+    return re.sub('|'.join(fill), lambda m: fill[m.group(0)], tpl)
+
+
+def write(path, text):
+    # the drill may be open right now: replace it in one step, never leave it half written
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(path + '.tmp', path)
 
 
 def main(vault, check=False, log=print):
@@ -130,6 +188,12 @@ def main(vault, check=False, log=print):
             n = sum(len(m['questions']) for m in s['modules'])
             st = sum(1 for m in s['modules'] for q in m['questions'] if q.get('star'))
             log(f'{t} {c:5} {len(s["modules"]):3} modules {n:5} questions  ★{st}')
+    fs = formulas(bank)
+    math, glyphs = mathtext.render(fs, VAULT, log=log) if fs else ({}, {})
+    for (t, d), where in fs.items():
+        e = math.get(('D' if d else 'I') + t, {'e': 'not rendered'}).get('e')
+        if e:
+            problems.append(f'{where}: LaTeX error: {e} in {t}')
     for p in problems:
         log('  ! ' + p)
     if check:
@@ -138,11 +202,11 @@ def main(vault, check=False, log=print):
     bank['default'] = tris[-1] if tris else None
     bank['vault'] = os.path.basename(os.path.abspath(VAULT))
     out = os.path.join(VAULT, 'Drill (offline).html')
-    open(out, 'w', encoding='utf-8').write(render(bank, 'Drill'))
+    write(out, render(bank, 'Drill', math, glyphs))
     log('-> ' + os.path.relpath(out, VAULT))
     for t in tris:
         one = {'trimesters': {t: bank['trimesters'][t]}, 'default': t, 'vault': bank['vault']}
         p = os.path.join(VAULT, f'Drill {t} (offline).html')
-        open(p, 'w', encoding='utf-8').write(render(one, f'Drill {t}'))
+        write(p, render(one, f'Drill {t}', math, glyphs))
         log('-> ' + os.path.relpath(p, VAULT))
     return 0

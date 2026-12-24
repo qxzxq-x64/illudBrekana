@@ -76,11 +76,12 @@ function trimester(category) { const m = String(category || '').match(/(\d+)/); 
 function fill(tpl, vars) { return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] != null ? String(vars[k]) : ''); }
 function parseJson(text) {
   let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
-  try { return JSON.parse(t); } catch (e) {
-    const a = t.indexOf('{'), b = t.lastIndexOf('}');
-    if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
-    throw e;
-  }
+  const a = t.indexOf('{'), b = t.lastIndexOf('}'), cut = a >= 0 && b > a ? t.slice(a, b + 1) : t;
+  // LaTeX with single backslashes is not JSON ("\(x\)", "\sigma"): double the ones that start no valid escape
+  const fixed = x => x.replace(/\\(?:\\|["/bfnrt]|u[0-9a-fA-F]{4}|)/g, m => m === '\\' ? '\\\\' : m);
+  let err;
+  for (const x of [t, cut, fixed(cut)]) try { return JSON.parse(x); } catch (e) { err = err || e; }
+  throw err;
 }
 
 // ---------------------------------------------------------------- Moodle tab (webview)
@@ -435,8 +436,24 @@ class Tasks {
   }
   async readJson(rel, dflt) { try { return JSON.parse(await this.p.app.vault.adapter.read(rel)); } catch (e) { return dflt; } }
   async writeJson(rel, data) { await this.p.ensureDir(path.posix.dirname(rel)); await this.p.app.vault.adapter.write(rel, JSON.stringify(data, null, 1)); }
-  weekText(canvas) {
-    return canvas.nodes.filter(n => n.type === 'text').map(n => n.text.replace(/!\[\[[^\]]*\]\]/g, '').trim()).filter(Boolean).join('\n\n---\n\n');
+  // the notes of a week, each under a header that names its real file and page / notebook cell, so Gemini can cite them
+  async sourcedText(canvas, course) {
+    const key = s => String(s || '').replace(/!\[\[[^\]]*\]\]/g, '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase().slice(0, 160), at = new Map();
+    for (const f of ['extract.json', 'extract_ai.json'])
+      for (const [file, notes] of Object.entries(await this.readJson(`${STATE}/${f}`, {}))) {
+        if (!file.startsWith(course + '/') || !Array.isArray(notes)) continue;
+        let cells = null;
+        if (/\.ipynb$/i.test(file)) { const nb = await this.readJson(file, {}); cells = (nb.cells || []).map(c => key([].concat(c.source || []).join(''))); }
+        notes.forEach((n, i) => {
+          let where = `page ${i + 1}`;
+          if (cells) { const k = key(n.title).slice(0, 40), c = k ? cells.findIndex(x => x.includes(k)) : -1; where = c < 0 ? '' : `cell ${c + 1}`; }
+          at.set(key(`${n.title} ${n.md}`), `=== SOURCE: ${file}${where ? ' | ' + where : ''} ===`);
+        });
+      }
+    return canvas.nodes.filter(n => n.type === 'text').map(n => {
+      const t = n.text.replace(/!\[\[[^\]]*\]\]/g, '').trim(), h = at.get(key(t.replace(/^#+\s*/, '')));
+      return t && (h ? h + '\n' + t : t);
+    }).filter(Boolean).join('\n\n---\n\n');
   }
   async build(job) {
     const a = this.p.app.vault.adapter, P = job.payload;
@@ -455,7 +472,7 @@ class Tasks {
     if (job.type === 'questions') {
       const pr = this.prompt('questions');
       if (!(await a.exists(P.week))) return { skip: 'week file gone' };
-      const text = this.weekText(JSON.parse(await a.read(P.week))).slice(0, 120000);
+      const text = (await this.sourcedText(JSON.parse(await a.read(P.week)), P.course)).slice(0, 120000);
       if (text.includes('⏳ Gemini has not read')) return { defer: 30 * 60000 };   // wait until the week is read
       return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500,
         parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lecture' : 'practice', week: path.basename(P.week, '.json'), count: P.count, text }) }] };
@@ -481,9 +498,14 @@ class Tasks {
       await this.writeJson(`${AI}/results/${P.chunk}.json`, notes);
       await this.assemble(P.file);
     } else if (job.type === 'questions') {
-      const qs = (data.questions || []).map(q => ({ q: String(q.q || '').trim(), options: (q.options || []).map(o => String(o).trim()), answer: String(q.answer || '').trim(), why: String(q.why || '').trim() }))
-        .filter(q => q.q && q.options.length >= 3 && q.options.length <= 6 && q.options.includes(q.answer) && new Set(q.options).size === q.options.length);
-      if (qs.length < Math.min(5, P.count / 3)) throw new Error(`only ${qs.length} valid questions`);
+      // LaTeX is repaired and rendered, quotes are looked up in the files (engine/studyengine/vet.py); what fails is dropped
+      const tmp = `${AI}/vet-${P.short}.json`;
+      await this.writeJson(tmp, { questions: data.questions || [] });
+      let res;
+      try { await this.p.engine('vet', ['--file', tmp]); res = await this.readJson(tmp, {}); } finally { if (await a.exists(tmp)) await a.remove(tmp); }
+      const qs = res.questions || [];
+      if (!Array.isArray(res.rejected)) throw new Error('the questions could not be checked');
+      if (qs.length < Math.min(5, P.count / 3)) throw new Error(`only ${qs.length} valid questions${res.rejected.length ? ' (' + res.rejected[0] + ')' : ''}`);
       const dir = `_bank/${P.tri}/${P.code}`;
       if (!(await a.exists(dir + '/_subject.json'))) await this.writeJson(dir + '/_subject.json', { name: P.course, format: [] });
       await this.writeJson(`${dir}/ai-${P.short}.json`, { title: (P.weekLabel ? P.weekLabel + ' ' : '') + (data.title || path.basename(P.week, '.json')).slice(0, 70),
@@ -541,9 +563,14 @@ module.exports = class StudyPipeline extends Plugin {
     this.settings.roles = Object.assign({}, DEFAULTS.roles, this.settings.roles);
     this.settings.models = this.settings.models.filter(m => m.role !== 'embed');          // embeddings are local now
     this.logLines = []; this.timers = {}; this.dirtyCourses = new Set(); this.engineChain = Promise.resolve();
-    const sp = path.join(this.dir, 'search.js'), nreq = window.require;   // Node's require (the plugin one only knows 'obsidian')
-    delete nreq.cache[nreq.resolve(sp)];
-    ({ Index, SearchView } = nreq(sp)(require('obsidian')));
+    const nreq = window.require;                      // Node's require (the plugin one only knows 'obsidian')
+    const part = f => { const p = path.join(this.dir, f); delete nreq.cache[nreq.resolve(p)]; return nreq(p)(require('obsidian')); };
+    ({ Index, SearchView } = part('search.js'));
+    const src = part('source.js');
+    this.registerView(src.SOURCE_VIEW, l => new src.SourceView(l));
+    // links of the drill: obsidian://study-source?vault=…&file=…&page=…&q=… opens the exact place (see source.js)
+    this.openSourceAt = p => src.openSource(this.app, p);
+    this.registerObsidianProtocolHandler('study-source', p => this.openSourceAt(p).catch(e => new Notice('Не удалось открыть источник: ' + e.message)));
     this.gemini = new Gemini(this); this.tasks = new Tasks(this); this.index = new Index(this);
     await this.gemini.load();
     this.gemini.jobs = this.gemini.jobs.filter(j => j.type !== 'embed' && j.type !== 'qref');

@@ -8,6 +8,8 @@ steps:
   build     build Lectures/Practice canvases (uses Gemini notes where present, measured heights)
   split     split canvases into Weeks/<CODE - Subject>/*.json
   drill     validate the question bank (_bank) and build the offline drill HTML (--check: only validate)
+  locate    give drill questions their exact source sentence, page / cell / line (--only T2/AML,...; --check: verify stored quotes)
+  vet       check a file of questions written by Gemini: LaTeX and source quotes (--file <vault path>)
   local     build canvases for a local course folder (markdown notes) and split them into Units (--dir <folder>)
   chunks    cut all materials into search chunks (.moodlecanvas/embed/chunks.json)
   embed     embed every chunk with the local model BAAI/bge-m3 (run with the embedding Python: torch + sentence-transformers)
@@ -36,6 +38,8 @@ def main():
     ap.add_argument('--k', type=int, default=8)
     ap.add_argument('--course', default='')
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--only', default='')
+    ap.add_argument('--file', default='')
     a = ap.parse_args()
     vault = os.path.abspath(a.vault)
     state = os.path.join(vault, '.moodlecanvas')
@@ -74,6 +78,14 @@ def main():
     elif a.step == 'drill':
         from studyengine import bank
         return bank.main(vault, a.check, log=log)
+    elif a.step == 'locate':
+        from studyengine import locate, vet
+        if a.check:
+            return vet.check_refs(vault, log=log)
+        locate.run(vault, log=log, only=[o for o in a.only.split(',') if o] or None)
+    elif a.step == 'vet':
+        from studyengine import vet
+        return vet.run(vault, a.file, log=log)
     elif a.step == 'chunks':
         from studyengine import chunks
         chunks.run(vault, log=log)

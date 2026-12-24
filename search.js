@@ -7,7 +7,7 @@
  *  search   cosine similarity + keyword boost (keywords alone while the model is unavailable)
  *  ask      Gemini gets a search_materials tool and calls it itself as often as it needs, then answers
  *           only from the fragments it found, citing them as [n]
- *  refs     every drill question is linked to the fragment of its course that supports it (keywords)
+ *  refs     every drill question gets the sentence of its course that supports it (engine step "locate")
  *  CLI      <embedding python> engine/run.py search --vault <vault> --q "..."  (same index, for scripts/Claude)
  */
 'use strict';
@@ -195,33 +195,21 @@ class Index {
     return name;
   }
 
-  // ---- link every drill question without a ref to the best fragment of its own course (keywords, instant)
+  // ---- give every drill question without a quote its exact place: file, page / cell / line and the supporting sentence
+  //      (engine step "locate"; refs that already have a quote are kept). bge-m3 when it is installed, else keywords.
   async linkQuestions() {
-    await this.load();
     if (!(await this.a.exists('_bank'))) return;
-    let n = 0, files = 0;
-    for (const t of (await this.a.list('_bank')).folders)
-      for (const s of (await this.a.list(t)).folders)
-        for (const f of (await this.a.list(s)).files) {
-          if (!f.endsWith('.json') || f.endsWith('_subject.json')) continue;
-          const m = JSON.parse(await this.a.read(f));
-          const code = f.split('/')[2];
-          const pool = this.chunks.filter(c => c.code === code);
-          if (!pool.length) continue;
-          const wk = m.week != null ? new RegExp('\\b' + m.week + '\\b') : null;
-          let changed = false;
-          for (const q of m.questions || []) {
-            if (q.ref) continue;
-            const kw = this.keyword(`${q.q} ${q.answer}`, pool);
-            let best = null, bs = 0;
-            for (const [id, sc] of kw) { const c = this.byId.get(id); const s2 = sc + (wk && wk.test(c.week) ? 0.15 : 0); if (s2 > bs) { bs = s2; best = c; } }
-            if (!best || bs < 0.3) continue;
-            q.ref = { file: best.file, page: best.page, title: best.title, course: best.course, snippet: best.text.slice(0, 700), score: Math.round(bs * 100) / 100 };
-            changed = true; n++;
-          }
-          if (changed) { await this.a.write(f, JSON.stringify(m, null, 1)); files++; }
-        }
-    if (n) { this.p.log(`index: linked ${n} drill questions in ${files} modules to their material`); this.p.later('drill', () => this.p.engine('drill')); }
+    const files = async () => { const out = []; for (const t of (await this.a.list('_bank')).folders) for (const s of (await this.a.list(t)).folders) out.push(...(await this.a.list(s)).files); return out; };
+    let todo = 0;
+    for (const f of await files()) {
+      if (!f.endsWith('.json') || f.endsWith('_subject.json')) continue;
+      todo += (JSON.parse(await this.a.read(f)).questions || []).filter(q => !q.noref && !(q.ref && (q.ref.quote || q.ref.exact))).length;
+    }
+    if (!todo) return;
+    if (fs.existsSync(this.embedPython())) try { await this.ensureServer(); } catch (e) { this.p.log('link: local model unavailable (' + e.message + '), keywords only'); }
+    await this.p.engine('locate');
+    this.p.log(`index: looked up the source of ${todo} drill questions`);
+    this.p.later('drill', () => this.p.engine('drill'));
   }
 
   // ---- one-time setup of the embedding Python: venv + torch (CUDA 12.6 build, supports GTX 10xx) + sentence-transformers
