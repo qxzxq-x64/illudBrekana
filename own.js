@@ -75,9 +75,6 @@ function same(a, b) {
   for (const [k, v] of g) c += Math.min(v, h.get(k) || 0);
   return n(g) + n(h) > 0 && 2 * c / (n(g) + n(h)) >= 0.88;
 }
-// a quiz attempt that is still running is not practice material
-const LIVE = /time left|not yet answered|finish attempt|answer saved|оставшееся время|осталось времени|пока нет ответа|ответ сохранен|закончить попытку|завершить попытку/i;
-const liveQuiz = text => LIVE.test(String(text || '').replace(/ё/g, 'е'));
 // 0..1: how steep the sharpest edges are compared with the contrast of the photo (grey = one byte per pixel)
 function sharpness(grey, w, h) {
   const hist = new Uint32Array(256), edge = new Uint32Array(256); let n = 0;
@@ -150,12 +147,10 @@ class Own {
   async readPhoto(png, jpeg, course) {
     let text = null, ocrError = null;
     try { text = await this.ocr(png); } catch (e) { ocrError = e; }
-    if (liveQuiz(text)) return { live: true };
     const g = this.p.gemini; let why = !this.p.settings.geminiKey ? 'no API key' : g.offlineUntil > Date.now() ? 'no connection' : '';
     if (!why) try {
       const pr = this.p.tasks.prompt('photo');
       const r = await g.photoNow({ system: pr.system, schema: pr.schema, est: 4000, parts: [{ data: jpeg.toString('base64'), mime: 'image/jpeg' }, { text: pr.instruction.replace('{{course}}', () => course) }] });
-      if (r.quiz_in_progress) return { live: true };
       return { by: 'gemini', questions: (r.questions || []).filter(x => x && String(x.q || '').trim()).map(x => {
         const o = (x.options || []).map(s => String(s).trim()).filter(Boolean);
         return { q: String(x.q).trim(), options: o.slice(0, MAX), msg: o.length > MAX ? `The photo has ${o.length} options, only ${MAX} are kept.` : x.unclear ? 'Part of the photo was hard to read: compare it.' : '' };
@@ -300,7 +295,7 @@ class OwnSection extends Component {
   }
   async readBatch(files, force) {
     if (!files.length) return;
-    const own = this.plugin.own, blurred = [], notes = []; let found = 0, dups = 0, live = 0, none = 0, local = 0, sent = 0, why = ''; const s = this.sub();
+    const own = this.plugin.own, blurred = [], notes = []; let found = 0, dups = 0, none = 0, local = 0, sent = 0, why = ''; const s = this.sub();
     for (const [i, f] of files.entries()) {
       this.info.setText(`Reading photo ${i + 1} of ${files.length}…`);
       try {
@@ -308,7 +303,6 @@ class OwnSection extends Component {
         // a photo: OCR or Gemini can still read many images this heuristic rates low.
         if (!force && await this.sharp(f) < SHARP) blurred.push(f);
         const r = await own.readPhoto(await this.image(f, 2600, 'image/png'), await this.image(f, 2000, 'image/jpeg'), s.name);
-        if (r.live) { live++; continue; }
         if (r.by === 'windows') { local++; why = r.why; }
         const qs = r.questions, known = await own.known(s); if (!qs.length) { none++; continue; }
         for (const d of qs) {
@@ -324,7 +318,7 @@ class OwnSection extends Component {
     this.info.setText([`Questions found: ${found}.`, sent && `Sent to Gemini for solving: ${sent}. They appear in the drill once two solutions agree.`,
       found > sent && `To check in the form below: ${found - sent}.`,
       local && `Read by Windows instead of Gemini (${why}): ${local}. Check the options.`,
-      dups && `Repeated questions skipped: ${dups}.`, none && `Photos without questions: ${none}.`, live && `Photos of a quiz in progress skipped: ${live}.`,
+      dups && `Repeated questions skipped: ${dups}.`, none && `Photos without questions: ${none}.`,
       blurred.length && `These photos may be blurred, so check their text carefully: ${blurred.map(f => f.name || 'photo').join(', ')}.`, ...notes].filter(Boolean).join(' '));
     this.drawDrafts();
   }
@@ -384,4 +378,4 @@ class OwnSection extends Component {
 }
 return { Own, OwnSection };
 };
-Object.assign(module.exports, { parse, rows, bestText, problem, same, liveQuiz, sharpness });
+Object.assign(module.exports, { parse, rows, bestText, problem, same, sharpness });
