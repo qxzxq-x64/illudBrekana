@@ -1,4 +1,4 @@
-"""Study Pipeline engine CLI (the Obsidian plugin calls this; it also works from a shell).
+"""illudBrekana engine CLI (the Obsidian plugin calls this; it also works from a shell).
 
 python run.py <step> --vault <vault> [--courses id,id] [...]
 steps:

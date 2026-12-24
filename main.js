@@ -1,4 +1,4 @@
-/* Study Pipeline: Moodle -> notes -> canvases -> weeks -> question bank -> drill, in one Obsidian plugin.
+/* illudBrekana: Moodle -> notes -> canvases -> weeks -> question bank -> drill, in one Obsidian plugin.
  *
  *  Moodle      a Moodle tab inside Obsidian (webview, your own sign-in) crawls courses and downloads files
  *  Engine      Python steps bundled in ./engine (links, local extraction + slide images, Gemini chunking,
@@ -103,7 +103,7 @@ class MoodleView extends ItemView {
     const w = this.web = document.createElement('webview');
     w.setAttribute('partition', 'persist:study-pipeline');
     w.setAttribute('src', this.plugin.settings.moodleUrl || 'about:blank');
-    if (!this.plugin.settings.moodleUrl) new Notice('Study pipeline: set your Moodle URL in Settings → Study pipeline → Setup');
+    if (!this.plugin.settings.moodleUrl) new Notice('illudBrekana: set your Moodle URL in Settings → illudBrekana → Setup');
     w.addClass('sp-webview');
     c.appendChild(w);
     this.ready = new Promise(res => w.addEventListener('dom-ready', res, { once: true }));
@@ -126,7 +126,7 @@ class MoodleView extends ItemView {
 class PanelView extends ItemView {
   constructor(leaf, plugin) { super(leaf); this.plugin = plugin; }
   getViewType() { return PANEL_VIEW; }
-  getDisplayText() { return 'Study pipeline'; }
+  getDisplayText() { return 'illudBrekana'; }
   getIcon() { return 'workflow'; }
   async onOpen() { this.render(); this.timer = window.setInterval(() => this.refresh(), 2000); }
   async onClose() { window.clearInterval(this.timer); }
@@ -150,7 +150,7 @@ class PanelView extends ItemView {
     const mr = m.createDiv('sp-row sp-wrap');
     btn(mr, 'Sync selected & run everything', () => p.runAll(), 'download new files, extract, queue Gemini, build canvases, fit heights, split weeks, build drill, update search');
     btn(mr, 'Search / ask', () => p.openSearch(), 'semantic search over the materials; ask Gemini');
-    m.createDiv({ cls: 'sp-muted', text: 'Single steps and one-time setup: Settings → Study pipeline.' });
+    m.createDiv({ cls: 'sp-muted', text: 'Single steps and one-time setup: Settings → illudBrekana.' });
 
     const g = sec('Gemini');
     this.gStat = g.createDiv('sp-gstat');
@@ -169,7 +169,7 @@ class PanelView extends ItemView {
     if (this.gStat) {
       const st = p.gemini.stats();
       this.gStat.empty();
-      this.gStat.createDiv({ text: `${p.settings.geminiKey ? '' : '⚠ no API key (Settings → Study pipeline). '}Queue: ${st.pending} waiting · ${st.running} running · ${st.done} done · ${st.error} failed${p.settings.paused ? ' · PAUSED' : ''}` });
+      this.gStat.createDiv({ text: `${p.settings.geminiKey ? '' : '⚠ no API key (Settings → illudBrekana). '}Queue: ${st.pending} waiting · ${st.running} running · ${st.done} done · ${st.error} failed${p.settings.paused ? ' · PAUSED' : ''}` });
       if (st.byType) this.gStat.createDiv({ cls: 'sp-muted', text: Object.entries(st.byType).map(([k, v]) => `${k}: ${v}`).join(' · ') });
       for (const m of st.models) {
         const d = this.gStat.createDiv('sp-model');
@@ -334,7 +334,7 @@ class Gemini {
     job.err = msg.slice(0, 300);
     if (e.local) {                                    // failed before any request was sent
       job.tries = (job.tries || 0) + 1; job.status = job.tries >= 3 ? 'error' : 'pending'; job.notBefore = Date.now() + 30000;
-      this.p.log(`Study pipeline: ${job.type} ${job.key}: ${msg.slice(0, 200)}`); return;
+      this.p.log(`illudBrekana: ${job.type} ${job.key}: ${msg.slice(0, 200)}`); return;
     }
     if (e.answer) {                                   // the model answered, but the answer was unusable
       job.tries = (job.tries || 0) + 1; job.status = job.tries >= 3 ? 'error' : 'pending'; job.notBefore = Date.now() + 10000;
@@ -372,7 +372,7 @@ class Gemini {
       this.p.log(`Gemini: ${m.id} is not available for this key (free tier?) — skipped until tomorrow.`);
     } else if (st === 401 || /API key not valid|API_KEY_INVALID/i.test(msg)) {
       this.s.paused = true; job.status = 'pending';
-      new Notice('Gemini: the API key was rejected. Queue paused — check Settings → Study pipeline.');
+      new Notice('Gemini: the API key was rejected. Queue paused — check Settings → illudBrekana.');
     } else if (st === 400 && /response_format|schema|responseSchema/i.test(msg) && !job.noSchema) {
       job.noSchema = true; job.status = 'pending';
     } else if (st === 404 && /model/i.test(msg)) {
@@ -665,7 +665,7 @@ module.exports = class StudyPipeline extends Plugin {
     this.registerView(MOODLE_VIEW, l => new MoodleView(l, this));
     this.registerView(PANEL_VIEW, l => new PanelView(l, this));
     this.registerView(SEARCH_VIEW, l => new SearchView(l, this));
-    this.addRibbonIcon('workflow', 'Study pipeline', () => this.openPanel());
+    this.addRibbonIcon('workflow', 'illudBrekana', () => this.openPanel());
     this.addRibbonIcon('search', 'Search course materials', () => this.openSearch());
     this.addSettingTab(new SettingsTab(this.app, this));
     this.status = this.addStatusBarItem();
@@ -727,7 +727,7 @@ module.exports = class StudyPipeline extends Plugin {
   async task(name, fn) {
     this.log(`── ${name}`);
     try { await fn(); this.log(`── ${name}: done`); }
-    catch (e) { this.log(`── ${name}: FAILED ${e.message || e}`); new Notice(`Study pipeline: ${name} failed — see the panel log`); }
+    catch (e) { this.log(`── ${name}: FAILED ${e.message || e}`); new Notice(`illudBrekana: ${name} failed — see the panel log`); }
   }
   async openPanel() {
     let leaf = this.app.workspace.getLeavesOfType(PANEL_VIEW)[0];
@@ -899,7 +899,7 @@ module.exports = class StudyPipeline extends Plugin {
     const count = Math.min(20, Math.max(5, +p.count || 10));
     this.gemini.add('review', `review:${id}`, { id, at, tri, code, course: subj.name || code, mode, beyond, topic: mode === 'topic' ? topic : '', missed: mode === 'missed' ? missed : [], count }, 1);
     this.log(`queued ${count} new ${code} questions (${mode === 'missed' ? missed.length + ' mistakes' : topic}${beyond ? ', beyond the lectures' : ''})`);
-    new Notice(!this.settings.geminiKey ? 'В очереди, но не задан ключ Gemini (Settings → Study pipeline).' : this.settings.paused ? 'В очереди, но очередь Gemini на паузе.' : `Gemini пишет ${count} вопросов по ${code}. Obsidian сообщит, когда они будут готовы.`, 8000);
+    new Notice(!this.settings.geminiKey ? 'В очереди, но не задан ключ Gemini (Settings → illudBrekana).' : this.settings.paused ? 'В очереди, но очередь Gemini на паузе.' : `Gemini пишет ${count} вопросов по ${code}. Obsidian сообщит, когда они будут готовы.`, 8000);
     return id;
   }
   async queueQuestions(force) {
@@ -1022,7 +1022,7 @@ class SettingsTab extends PluginSettingTab {
     const save = () => p.saveSettings();
     const head = (t, d) => { const h = new Setting(c).setName(t).setHeading(); if (d) h.setDesc(d); };
     // buttons run through the panel's task runner: progress in the panel log, a notice when done
-    const run = (name, fn) => { new Notice(`Study pipeline: ${name}…`); p.openPanel(); p.task(name, async () => { await fn(); new Notice(`Study pipeline: ${name} — done`); }); };
+    const run = (name, fn) => { new Notice(`illudBrekana: ${name}…`); p.openPanel(); p.task(name, async () => { await fn(); new Notice(`illudBrekana: ${name} — done`); }); };
     const step = (name, desc, label, fn) => new Setting(c).setName(name).setDesc(desc).addButton(b => b.setButtonText(label).onClick(() => run(name, fn)));
     const toggle = (k, name, desc) => new Setting(c).setName(name).setDesc(desc || '').addToggle(t => t.setValue(s[k]).onChange(v => { s[k] = v; save(); }));
 
