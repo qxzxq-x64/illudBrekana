@@ -16,6 +16,9 @@ const child = require('child_process');
 
 const SHARP = 0.22;                                              // below this the letters of a photo are smeared
 const L = 'ABCDEFGH', FILE = '.moodlecanvas/own.json', MAX = 6;
+// Drag-and-drop and clipboard files sometimes have an empty MIME type in Electron.
+// Do not reject a supported image just because the browser omitted that metadata.
+const imageFile = f => /^image\/(?:png|jpe?g|webp|bmp)$/i.test(f.type || '') || /\.(?:png|jpe?g|webp|bmp)$/i.test(f.name || '');
 const RU = /(?:^|\s)(?:и|в|на|что|не|для|это|из|при|как|какой|какая|какое|какие|чему|по|с|от)(?=\s|$)/gi;
 const EN = /\b(?:the|of|is|are|and|which|what|to|a|an|in|for|with|does|how|it|by)\b/gi;
 
@@ -127,11 +130,12 @@ class Own {
     fs.writeFileSync(tmp, png);
     return new Promise((resolve, reject) => {
       const pr = child.spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(this.p.dir, 'ocr.ps1'), '-Image', tmp], { windowsHide: true });
-      const out = [], err = [], timer = setTimeout(() => pr.kill(), 60000);
+      // OCR may take over a minute for a large/high-resolution page.  Let it
+      // finish instead of killing the process and treating the image as unreadable.
+      const out = [], err = [];
       pr.stdout.on('data', d => out.push(d)); pr.stderr.on('data', d => err.push(d));
       pr.on('error', reject);
       pr.on('close', code => {
-        clearTimeout(timer);
         if (code) return reject(new Error(Buffer.concat(err).toString('utf8').trim().split('\n')[0] || 'text recognition was interrupted'));
         try {
           const r = JSON.parse(Buffer.concat(out).toString('utf8'));
@@ -264,9 +268,9 @@ class OwnSection extends Component {
     bar.createEl('button', { text: 'Type a question' }).onclick = () => { this.drafts.unshift({ q: '', options: ['', '', '', ''] }); this.drawDrafts(); };
     this.info = b.createDiv({ cls: 'sp-muted', text: 'Photos of your notes, a textbook or a problem sheet: choose them, drop them here or paste with Ctrl+V. Gemini reads and solves them, so the photo is sent to Google; without a connection Windows reads the text here. The plugin does not keep the photo.' });
     this.box = b.createDiv(); this.lists = b.createDiv();
-    this.registerDomEvent(c, 'paste', e => { const f = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (f.length) { e.preventDefault(); this.readAll(f); } });
+    this.registerDomEvent(c, 'paste', e => { const f = [...(e.clipboardData?.files || [])].filter(imageFile); if (f.length) { e.preventDefault(); this.readAll(f); } });
     this.registerDomEvent(c, 'dragover', e => e.preventDefault());
-    this.registerDomEvent(c, 'drop', e => { e.preventDefault(); this.readAll([...e.dataTransfer.files].filter(f => f.type.startsWith('image/'))); });
+    this.registerDomEvent(c, 'drop', e => { e.preventDefault(); this.readAll([...e.dataTransfer.files].filter(imageFile)); });
     c.tabIndex = -1;
     own.onChange = () => this.refresh();
     await this.refresh();
@@ -300,7 +304,9 @@ class OwnSection extends Component {
     for (const [i, f] of files.entries()) {
       this.info.setText(`Reading photo ${i + 1} of ${files.length}…`);
       try {
-        if (!force && await this.sharp(f) < SHARP) { blurred.push(f); continue; }
+        // Sharpness is useful feedback, but it must not prevent a user from adding
+        // a photo: OCR or Gemini can still read many images this heuristic rates low.
+        if (!force && await this.sharp(f) < SHARP) blurred.push(f);
         const r = await own.readPhoto(await this.image(f, 2600, 'image/png'), await this.image(f, 2000, 'image/jpeg'), s.name);
         if (r.live) { live++; continue; }
         if (r.by === 'windows') { local++; why = r.why; }
@@ -319,8 +325,7 @@ class OwnSection extends Component {
       found > sent && `To check in the form below: ${found - sent}.`,
       local && `Read by Windows instead of Gemini (${why}): ${local}. Check the options.`,
       dups && `Repeated questions skipped: ${dups}.`, none && `Photos without questions: ${none}.`, live && `Photos of a quiz in progress skipped: ${live}.`,
-      blurred.length && `Blurred photos skipped: ${blurred.map(f => f.name || 'photo').join(', ')}. Take them again, closer and in focus.`, ...notes].filter(Boolean).join(' '));
-    if (blurred.length) this.info.createEl('button', { text: 'Read the blurred ones anyway' }).onclick = () => this.readAll(blurred, true);
+      blurred.length && `These photos may be blurred, so check their text carefully: ${blurred.map(f => f.name || 'photo').join(', ')}.`, ...notes].filter(Boolean).join(' '));
     this.drawDrafts();
   }
   // every complete draft goes to Gemini; the others stay in the form with the reason
