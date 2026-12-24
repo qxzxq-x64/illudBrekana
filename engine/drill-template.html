@@ -155,7 +155,7 @@ const fmt=s=>{s=String(s??'');let out='',at=0;
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
 /* ---- languages: the interface, and questions that have a translation (q.tr = {ru|en: {...}}) */
 const U={
- ru:{lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',algo:'Маски и порядок шагов',review:'По ошибкам и темам (Gemini)',other:'Другое',
+ ru:{lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',algo:'Маски и порядок шагов',review:'По ошибкам и темам (Gemini)',own:'Свои вопросы',ownS:n=>`Добавлены тобой: ${n}`,own0:'Добавляются в Obsidian, вкладка «Свои вопросы»',other:'Другое',
   sub:(n,m)=>`Вопросов: ${n}, модулей: ${m}. Ошибки сохраняются в этом браузере.`,week:n=>'Неделя '+n,format:'Формат экзамена',perRun:'Вопросов за прогон:',all:'Все',
   mix:'Смешанный прогон',mixS:n=>`Случайные вопросы из всех модулей предмета: ${n}`,moodle:'Из Moodle',moodleS:n=>`Вопросы из реальных тестов и квизов: ${n}`,moodle0:'Пока нет вопросов из Moodle',
   missed:'Мои ошибки',missedS:n=>`К исправлению: ${n}. Верный ответ убирает вопрос.`,missed0:'Пока пусто. Сюда попадают неверные ответы.',
@@ -168,7 +168,7 @@ const U={
   maskHint:'Выбери пропуск, затем вариант для него.',orderHint:'Нажимай шаги в правильном порядке. Повторное нажатие снимает шаг.',partial:(a,b)=>`Верно мест: ${a} из ${b}.`,order:'Правильный порядок:',
   src:'Источник: ',mat:'Материал: ',page:'стр.',cell:'ячейка',line:'строка',open:'Открыть это место в источнике',orig:'Показать оригинал',trans:'Показать перевод',
   pct:n=>n+'% верно',none:'Нет ответов',again:'Повторить ошибки',home:'К режимам',back:'← Назад',search:'Поиск по вопросу, ответу или объяснению',more:n=>`…ещё ${n}, уточните поиск`,nothing:'Ничего не найдено.'},
- en:{lecture:'Lectures',practice:'Practice',exam:'Exam / tests',vocab:'Vocabulary',grammar:'Grammar',terms:'Terms',algo:'Blanks and step order',review:'By mistakes and topics (Gemini)',other:'Other',
+ en:{lecture:'Lectures',practice:'Practice',exam:'Exam / tests',vocab:'Vocabulary',grammar:'Grammar',terms:'Terms',algo:'Blanks and step order',review:'By mistakes and topics (Gemini)',own:'My own questions',ownS:n=>`Added by you: ${n}`,own0:'Add them in Obsidian, tab "Свои вопросы"',other:'Other',
   sub:(n,m)=>`${n} questions in ${m} modules. Mistakes are saved in this browser.`,week:n=>'Week '+n,format:'Exam format',perRun:'Questions per run:',all:'All',
   mix:'Mixed run',mixS:n=>`${n} random questions from every module of the subject`,moodle:'From Moodle',moodleS:n=>`${n} questions from real tests and quizzes`,moodle0:'No Moodle questions yet',
   missed:'My mistakes',missedS:n=>`${n} to fix. A correct answer removes the question.`,missed0:'Empty so far. Wrong answers are collected here.',
@@ -253,10 +253,10 @@ function header(){
 
 function home(){
   run=null; view=home; header();
-  const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length, algo=qs.filter(q=>q.type).length;
+  const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length, algo=qs.filter(q=>q.type).length, own=qs.filter(q=>q.mod.kind==='own').length;
   const byKind={}, byId=new Map(qs.map(q=>[q.id,q])), lost=[...ms].map(i=>byId.get(i)).filter(Boolean);
   // one section per week (lectures, then practice); modules without a week stay grouped by kind: new questions first, the rest last
-  const wk=m=>m.kind!=='review'&&Number.isFinite(m.week)?m.week:null, rank=k=>k==='review'?-1:k[0]==='#'?+k.slice(1):1e6;
+  const wk=m=>m.kind!=='review'&&Number.isFinite(m.week)?m.week:null, rank=k=>k==='review'?-2:k==='own'?-1:k[0]==='#'?+k.slice(1):1e6;
   S().modules.forEach(m=>(byKind[wk(m)==null?m.kind||'other':'#'+wk(m)]??=[]).push(m));
   const groups=Object.entries(byKind).sort((a,b)=>rank(a[0])-rank(b[0]));
   const label=k=>k[0]==='#'?t('week',k.slice(1)):t(k);
@@ -270,6 +270,7 @@ function home(){
     ${mode('algo',algo,t('algo'),algo?t('algoS',algo):t('algo0'))}
     ${mode('missed',ms.size,t('missed'),ms.size?t('missedS',ms.size):t('missed0'))}
     ${mode('star',stars,'<span class="star">★</span> '+t('moodle'),stars?t('moodleS',stars):t('moodle0'))}
+    ${mode('own',own,t('own'),own?t('ownS',own):t('own0'))}
     ${mode('picked',picked.size,t('picked'),picked.size?t('pickedS',picked.size):t('picked0'))}
     ${mode('gloss',1,t('gloss'),t('glossS'))}
   </div>
@@ -302,6 +303,7 @@ function start(m){
   if(m==='gloss') return gloss();
   if(m==='mix') return begin(m,cut(shuffle(qs)));
   if(m==='algo') return begin(m,cut(shuffle(qs.filter(q=>q.type))));
+  if(m==='own') return begin(m,cut(shuffle(qs.filter(q=>q.mod.kind==='own'))));
   if(m==='star') return begin(m,cut(shuffle(qs.filter(q=>q.star))));
   if(m==='missed') return begin(m,cut(shuffle(qs.filter(q=>ms.has(q.id)))));
   if(m==='picked') return begin(m,cut(shuffle(qs.filter(q=>picked.has(q.mod.id)))));

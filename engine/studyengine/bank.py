@@ -9,7 +9,7 @@ Module file
   {
     "title":  "W3 Hugging Face Transformers",      shown on the module button
     "week":   3,                                    optional, used for sorting
-    "kind":   "lecture|practice|exam|vocab|grammar|terms|other",
+    "kind":   "lecture|practice|exam|vocab|grammar|terms|own|other",
     "source": "generated|moodle",                   moodle = copied from a real Moodle test
     "from":   ["AI Essentials.../Week 3/..."],      optional: vault paths the questions were built from
     "questions": [
@@ -48,7 +48,7 @@ HERE = VAULT = None          # set by configure(vault): HERE = <vault>/_bank
 def configure(vault):
     global HERE, VAULT
     VAULT, HERE = vault, os.path.join(vault, '_bank')
-KINDS = {'lecture', 'practice', 'exam', 'vocab', 'grammar', 'terms', 'algo', 'review', 'other'}
+KINDS = {'lecture', 'practice', 'exam', 'vocab', 'grammar', 'terms', 'algo', 'review', 'own', 'other'}
 
 
 BLANK = re.compile(r'\[_(\d+)_\]')
@@ -255,7 +255,7 @@ def collect(problems):
             mods = [m for m in mods if m and m['questions']]
             if not mods:
                 continue
-            order = list(meta.get('kind_order', ['review', 'exam', 'lecture', 'practice', 'algo', 'grammar', 'vocab', 'terms', 'other']))
+            order = list(meta.get('kind_order', ['review', 'own', 'exam', 'lecture', 'practice', 'algo', 'grammar', 'vocab', 'terms', 'other']))
             mods.sort(key=lambda m: (order.index(m['kind']) if m['kind'] in order else 99,
                                      m['week'] if isinstance(m['week'], (int, float)) else 999, m['title']))
             subjects[code] = {'name': meta.get('name', code), 'format': meta.get('format', []), 'modules': mods}

@@ -16,6 +16,7 @@ const child = require('child_process');
 
 const SEARCH_VIEW = 'study-pipeline-search';
 let Index, SearchView;          // from search.js, loaded in onload (it needs the Obsidian API passed in)
+let OwnView, OWN_VIEW;           // from own.js
 const MOODLE_VIEW = 'study-pipeline-moodle';
 const PANEL_VIEW = 'study-pipeline-panel';
 const STATE = '.moodlecanvas';
@@ -38,7 +39,7 @@ const DEFAULTS = {
     { id: 'gemini-3.6-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
     { id: 'gemini-4-hydrogen', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: false },
   ],
-  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', translate: 'bulk', format: 'bulk', topics: 'bulk' },
+  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', solve: 'quality', solve2: 'quality', translate: 'bulk', format: 'bulk', topics: 'bulk' },
   autoIndex: true,              // keep the local search index (bge-m3 embeddings) up to date
   embedPython: '',              // Python with torch + sentence-transformers (default ~/.study-pipeline/venv)
   autoFit: true,                // fit heights + re-layout whenever Gemini notes rebuild a course
@@ -172,6 +173,7 @@ class PanelView extends ItemView {
     if (!(p.courseList || []).length) list.createDiv({ cls: 'sp-muted', text: `Selected: ${p.settings.selected.join(', ') || 'none'} — sign in in the Moodle tab, then List courses.` });
     const mr = m.createDiv('sp-row sp-wrap');
     btn(mr, 'Sync selected & run everything', () => p.runAll(), 'download new files, extract, queue Gemini, build canvases, fit heights, split weeks, build drill, update search');
+    btn(mr, 'Own questions', () => p.openOwn(), 'add questions from a photo or by hand');
     btn(mr, 'Search / ask', () => p.openSearch(), 'semantic search over the materials; ask Gemini');
     m.createDiv({ cls: 'sp-muted', text: 'Single steps and one-time setup: Settings → illudBrekana.' });
 
@@ -515,6 +517,7 @@ class Tasks {
     }
     if (job.type === 'review') return this.buildReview(P);
     if (job.type === 'translate') return this.buildTranslate(P);
+    if (/^solve2?$/.test(job.type)) return this.p.own.build(job, fill);
     if (job.type === 'check') {
       const pr = this.prompt('check'), set = await this.readJson(P.file, null);
       if (!set) return { skip: 'question set gone' };
@@ -653,6 +656,8 @@ class Tasks {
       await this.finishReview(job, data);
     } else if (job.type === 'translate') {
       await this.finishTranslate(job, data);
+    } else if (/^solve2?$/.test(job.type)) {
+      await this.p.own.finish(job, data);
     } else if (job.type === 'check') {
       await this.finishCheck(job, data);
     } else if (job.type === 'format') {
@@ -709,7 +714,8 @@ module.exports = class StudyPipeline extends Plugin {
     const nreq = window.require;                      // Node's require (the plugin one only knows 'obsidian')
     const part = f => { const p = path.join(this.dir, f); delete nreq.cache[nreq.resolve(p)]; return nreq(p)(require('obsidian')); };
     ({ Index, SearchView } = part('search.js'));
-    const src = part('source.js');
+    const src = part('source.js'), own = part('own.js');
+    ({ OwnView, OWN_VIEW } = own); this.own = new own.Own(this); this.Notice = Notice;
     this.registerView(src.SOURCE_VIEW, l => new src.SourceView(l));
     // links of the drill: obsidian://study-source?vault=…&file=…&page=…&q=… opens the exact place (see source.js)
     this.openSourceAt = p => src.openSource(this.app, p);
@@ -722,8 +728,11 @@ module.exports = class StudyPipeline extends Plugin {
     this.registerView(MOODLE_VIEW, l => new MoodleView(l, this));
     this.registerView(PANEL_VIEW, l => new PanelView(l, this));
     this.registerView(SEARCH_VIEW, l => new SearchView(l, this));
+    this.registerView(OWN_VIEW, l => new OwnView(l, this));
+    this.addRibbonIcon('list-plus', 'Свои вопросы', () => this.openOwn());
     this.addRibbonIcon('workflow', 'illudBrekana', () => this.openPanel());
     this.addRibbonIcon('search', 'Search course materials', () => this.openSearch());
+    this.later('own', () => this.own.queue(), 15000);          // questions added just before Obsidian was closed
     this.addSettingTab(new SettingsTab(this.app, this));
     this.status = this.addStatusBarItem();
     this.registerInterval(window.setInterval(() => { this.gemini.tick(); this.updateStatus(); }, 1500));
@@ -732,6 +741,7 @@ module.exports = class StudyPipeline extends Plugin {
     cmd('open-panel', 'Open panel', () => this.openPanel());
     cmd('open-moodle', 'Open Moodle tab', () => this.openMoodle());
     cmd('open-search', 'Search / ask the course materials', () => this.openSearch());
+    cmd('open-own', 'Own questions (photo or text)', () => this.openOwn());
     cmd('update-index', 'Update the embedding index of the materials', () => this.task('Index', () => this.index.update()));
     cmd('link-questions', 'Link drill questions to their material', () => this.task('Link questions', () => this.index.linkQuestions()));
     cmd('install-embeddings', 'Install the local embedding model (bge-m3: torch + sentence-transformers)', () => this.task('Install embeddings', () => this.index.install()));
@@ -795,6 +805,11 @@ module.exports = class StudyPipeline extends Plugin {
   async openSearch() {
     let leaf = this.app.workspace.getLeavesOfType(SEARCH_VIEW)[0];
     if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: SEARCH_VIEW, active: true }); }
+    this.app.workspace.revealLeaf(leaf);
+  }
+  async openOwn() {
+    let leaf = this.app.workspace.getLeavesOfType(OWN_VIEW)[0];
+    if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: OWN_VIEW, active: true }); }
     this.app.workspace.revealLeaf(leaf);
   }
   async openMoodle() {
@@ -1130,7 +1145,7 @@ class SettingsTab extends PluginSettingTab {
       const del = grid.createEl('button', { cls: 'clickable-icon', text: '✕' }); del.title = 'Remove'; del.onclick = () => { s.models.splice(i, 1); save(); this.display(); };
     });
     new Setting(c).addButton(b => b.setButtonText('Add model').onClick(() => { s.models.push({ id: 'gemini-flash-lite-latest', role: 'bulk', rpm: 10, tpm: 250000, rpd: 100, enabled: false }); save(); this.display(); }));
-    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', translate: 'Translation of drill questions', answer: 'Answers in search' };
+    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', solve: 'Answers to your own questions', solve2: 'Second solution of your own questions', translate: 'Translation of drill questions', answer: 'Answers in search' };
     for (const k of Object.keys(roleName).filter(k => k in DEFAULTS.roles).concat(Object.keys(DEFAULTS.roles).filter(k => !(k in roleName))))
       new Setting(c).setName(roleName[k] || k).setDesc('Which models are tried first.').addDropdown(d => d.addOptions({ quality: 'Flash first (better)', bulk: 'Flash-Lite first (more per day)' }).setValue(s.roles[k]).onChange(v => { s.roles[k] = v; save(); }));
     new Setting(c).setName('Parallel requests').addSlider(x => x.setLimits(1, 8, 1).setValue(s.maxParallel).setDynamicTooltip().onChange(v => { s.maxParallel = v; save(); }));
