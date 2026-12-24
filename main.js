@@ -38,7 +38,7 @@ const DEFAULTS = {
     { id: 'gemini-3.6-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
     { id: 'gemini-4-hydrogen', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: false },
   ],
-  roles: { read: 'quality', questions: 'quality', answer: 'quality', format: 'bulk', topics: 'bulk' },
+  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', format: 'bulk', topics: 'bulk' },
   autoIndex: true,              // keep the local search index (bge-m3 embeddings) up to date
   embedPython: '',              // Python with torch + sentence-transformers (default ~/.study-pipeline/venv)
   autoFit: true,                // fit heights + re-layout whenever Gemini notes rebuild a course
@@ -74,6 +74,8 @@ function nextResetMs() {
 }
 function trimester(category) { const m = String(category || '').match(/(\d+)/); return m ? 'T' + m[1] : 'T0'; }
 function fill(tpl, vars) { return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] != null ? String(vars[k]) : ''); }
+// fingerprint of a question text, the same as qhash in engine/drill-template.html
+function qhash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); }
 function parseJson(text) {
   let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
   const a = t.indexOf('{'), b = t.lastIndexOf('}'), cut = a >= 0 && b > a ? t.slice(a, b + 1) : t;
@@ -338,6 +340,17 @@ class Gemini {
       job.tries = (job.tries || 0) + 1; job.status = job.tries >= 3 ? 'error' : 'pending'; job.notBefore = Date.now() + 10000;
       this.p.log(`Gemini ✗ ${job.type} ${job.key}: ${msg.slice(0, 200)}${job.status === 'error' ? ' (gave up)' : ' (will retry)'}`); return;
     }
+    if (st === 0 && /net::ERR_/.test(msg)) {          // no connection to Google at all: keep the job, try again later
+      u.count = Math.max(0, u.count - (job.units || 1));
+      job.status = 'pending'; job.notBefore = Date.now() + 5 * 60000;
+      if (!(this.netNotice > Date.now() - 30 * 60000)) {
+        this.netNotice = Date.now();
+        this.p.log(`Gemini: no connection (${msg.slice(0, 120)}); the queue tries again every 5 minutes.`);
+        new Notice(/CERT/.test(msg) ? 'Gemini недоступен: эта сеть подменяет сертификат Google. Подключись к другой сети (например, раздай интернет с телефона), очередь продолжит сама.'
+          : 'Gemini недоступен: нет связи. Очередь продолжит сама.', 15000);
+      }
+      this.p.saveSettings(); return;
+    }
     if (st === 429) {
       u.count = Math.max(0, u.count - (job.units || 1));
       // Google names the exhausted quota: quotaId "...PerMinute..." / "...PerDay..." (+ quotaValue = the real limit)
@@ -477,6 +490,13 @@ class Tasks {
       return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500,
         parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lecture' : 'practice', week: path.basename(P.week, '.json'), count: P.count, text }) }] };
     }
+    if (job.type === 'review') return this.buildReview(P);
+    if (job.type === 'check') {
+      const pr = this.prompt('check'), set = await this.readJson(P.file, null);
+      if (!set) return { skip: 'question set gone' };
+      const text = set.questions.map((q, i) => `${i + 1}. ${q.q}\n` + q.options.map((o, k) => `${'ABCDEFGH'[k]}) ${o}`).join('\n')).join('\n\n');
+      return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500, parts: [{ text: fill(pr.instruction, { course: P.course, questions: text }) }] };
+    }
     if (job.type === 'format') {
       const pr = this.prompt('format');
       const text = await a.read(P.file);
@@ -489,6 +509,74 @@ class Tasks {
     }
     throw new Error('unknown job type ' + job.type);
   }
+  // ---- new questions by the student's mistakes or by topic (asked for in the drill)
+  async bankModules(P) {
+    const a = this.p.app.vault.adapter, dir = `_bank/${P.tri}/${P.code}`, out = [];
+    for (const f of (await a.list(dir)).files) if (f.endsWith('.json') && !f.endsWith('_subject.json')) out.push({ name: path.posix.basename(f, '.json'), ...(await this.readJson(f, {})) });
+    return out;
+  }
+  async buildReview(P) {
+    const pr = this.prompt('review'), mods = await this.bankModules(P), wrong = [];
+    for (const x of P.missed || []) {
+      const find = m => (m.questions || []).find(q => qhash(q.q) === x.hash);
+      const m = mods.find(m => m.name === x.mod && find(m)) || mods.find(find);
+      if (m) wrong.push({ q: find(m), chosen: find(m).options[x.chosen] });
+    }
+    if (P.mode === 'missed' && !wrong.length) return { skip: 'these questions are no longer in the bank' };
+    // course fragments: the source of every mistake, then the closest ones for each mistake / the topic
+    await this.p.index.load();
+    const got = new Map(), add = c => got.set(c.id, c), queries = P.mode === 'missed' ? wrong.map(w => `${w.q.q} ${w.q.answer}`) : [P.topic];
+    for (const w of wrong) { const r = w.q.ref; if (r && r.page) this.p.index.chunks.filter(c => c.file === r.file && +c.page === r.page).slice(0, 2).forEach(add); }
+    for (const q of queries) for (const r of (await this.p.index.search(q, { k: P.mode === 'missed' ? 4 : 16, code: P.code })).results) add(r.c);
+    let text = '';
+    for (const c of got.values()) {
+      const nb = /\.ipynb$/i.test(c.file), t = `=== SOURCE: ${c.file}${c.page && !nb ? ` | page ${c.page}` : ''} ===\n${c.text}\n\n`;
+      if (text.length + t.length <= 60000) text += t;
+    }
+    if (!text && !P.beyond) return { skip: 'no course material found for this topic' };
+    // questions on the same subject that exist already
+    const words = s => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []), want = words(queries.join(' '));
+    const old = mods.flatMap(m => m.questions || []).map(q => ({ q: q.q, n: [...words(q.q + ' ' + q.answer)].filter(w => want.has(w)).length }))
+      .filter(x => x.n).sort((x, y) => y.n - x.n).slice(0, 40).map(x => '- ' + x.q.replace(/\s+/g, ' ')).join('\n');
+    const mistakes = wrong.map((w, i) => `${i + 1}. ${w.q.q}\nOptions: ${w.q.options.join(' | ')}\nChosen by the student: ${w.chosen || 'unknown, but wrong'}\nCorrect: ${w.q.answer}\nWhy: ${w.q.why || ''}`).join('\n\n');
+    const kind = P.beyond ? 'beyond' : 'lecture', vars = { course: P.course, count: P.count, topic: P.topic, mistakes };
+    const msg = fill(pr['instruction_' + kind], { ...vars, task: fill(pr['task_' + P.mode], vars), scope: pr['scope_' + kind], existing: old || '(none)', text: text || '(none)' });
+    return { system: pr.system, schema: P.beyond ? pr.schema_beyond : pr.schema, est: Math.ceil(msg.length / 3) + 1500, parts: [{ text: msg }] };
+  }
+  async finishReview(job, data) {
+    const P = job.payload, res = await this.vet(P.id, data.questions);
+    if (res.questions.length < Math.min(5, P.count / 3)) throw new Error(`only ${res.questions.length} valid questions${res.rejected.length ? ' (' + res.rejected[0] + ')' : ''}`);
+    const file = `${AI}/review/${P.id}.json`;
+    await this.writeJson(file, { title: String(data.title || P.topic || '').trim(), model: job.model, questions: res.questions });
+    this.p.gemini.add('check', `check:${P.id}`, { ...P, file, missed: undefined }, 1);
+  }
+  // a second request solved the questions without seeing the answers: keep those where both agree
+  async finishCheck(job, data) {
+    const P = job.payload, a = this.p.app.vault.adapter, set = await this.readJson(P.file, null);
+    if (!set) throw new Error('question set gone');
+    const by = new Map((data.answers || []).map(x => [+x.n, String(x.choice || '').trim().toUpperCase()[0]]));
+    if (by.size < set.questions.length * 0.8) throw new Error(`self-check answered ${by.size} of ${set.questions.length} questions`);
+    const qs = set.questions.filter((q, i) => q.options['ABCDEFGH'.indexOf(by.get(i + 1))] === q.answer);
+    this.p.log(`self-check: ${qs.length} of ${set.questions.length} questions kept`);
+    if (!qs.length) { await a.remove(P.file); new Notice('Gemini: ни один новый вопрос не прошёл самопроверку. Попробуй запросить ещё раз.', 10000); return; }
+    if (P.beyond) for (const q of qs) { q.noref = true; q.src = 'вне лекций, общие знания Gemini'; }
+    const d = new Date(P.at), day = `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`;
+    await this.writeJson(`_bank/${P.tri}/${P.code}/gen-${P.id}.json`, { title: `${day} ${P.mode === 'missed' ? 'Ошибки' : 'Тема'}${P.beyond ? ', вне лекций' : ''}: ${set.title}`.slice(0, 100),
+      week: null, kind: 'review', source: 'generated', model: set.model, checked: job.model, topic: P.topic || undefined, questions: qs });
+    await a.remove(P.file);
+    await this.p.engine('drill');
+    if (!P.beyond) this.p.later('link', () => this.p.index.linkQuestions(), 20000);
+    new Notice(`Дрилл: ${qs.length} новых вопросов по ${P.code} готовы. Обнови страницу дрилла.`, 15000);
+  }
+  // LaTeX is repaired and rendered, quotes are looked up in the files (engine/studyengine/vet.py); what fails is dropped
+  async vet(id, questions) {
+    const a = this.p.app.vault.adapter, tmp = `${AI}/vet-${id}.json`;
+    await this.writeJson(tmp, { questions: questions || [] });
+    let res;
+    try { await this.p.engine('vet', ['--file', tmp]); res = await this.readJson(tmp, {}); } finally { if (await a.exists(tmp)) await a.remove(tmp); }
+    if (!Array.isArray(res.rejected)) throw new Error('the questions could not be checked');
+    return { questions: [], ...res };
+  }
   async finish(job, data) {
     const P = job.payload, a = this.p.app.vault.adapter;
     if (job.type === 'embed' || job.type === 'qref') return;
@@ -498,13 +586,7 @@ class Tasks {
       await this.writeJson(`${AI}/results/${P.chunk}.json`, notes);
       await this.assemble(P.file);
     } else if (job.type === 'questions') {
-      // LaTeX is repaired and rendered, quotes are looked up in the files (engine/studyengine/vet.py); what fails is dropped
-      const tmp = `${AI}/vet-${P.short}.json`;
-      await this.writeJson(tmp, { questions: data.questions || [] });
-      let res;
-      try { await this.p.engine('vet', ['--file', tmp]); res = await this.readJson(tmp, {}); } finally { if (await a.exists(tmp)) await a.remove(tmp); }
-      const qs = res.questions || [];
-      if (!Array.isArray(res.rejected)) throw new Error('the questions could not be checked');
+      const res = await this.vet(P.short, data.questions), qs = res.questions;
       if (qs.length < Math.min(5, P.count / 3)) throw new Error(`only ${qs.length} valid questions${res.rejected.length ? ' (' + res.rejected[0] + ')' : ''}`);
       const dir = `_bank/${P.tri}/${P.code}`;
       if (!(await a.exists(dir + '/_subject.json'))) await this.writeJson(dir + '/_subject.json', { name: P.course, format: [] });
@@ -512,6 +594,10 @@ class Tasks {
         week: P.weekNum, kind: P.kind === 'L' ? 'lecture' : 'practice', source: 'generated', model: job.model, from: [P.week], questions: qs });
       this.p.later('drill', () => this.p.engine('drill'));
       this.p.later('link', () => this.p.index.linkQuestions(), 20000);
+    } else if (job.type === 'review') {
+      await this.finishReview(job, data);
+    } else if (job.type === 'check') {
+      await this.finishCheck(job, data);
     } else if (job.type === 'format') {
       if (!data.md || data.md.length < 0.5 * (await a.read(P.file)).length) throw new Error('formatted note is suspiciously short — kept the original');
       await this.p.ensureDir(`${AI}/backup`);
@@ -571,6 +657,8 @@ module.exports = class StudyPipeline extends Plugin {
     // links of the drill: obsidian://study-source?vault=…&file=…&page=…&q=… opens the exact place (see source.js)
     this.openSourceAt = p => src.openSource(this.app, p);
     this.registerObsidianProtocolHandler('study-source', p => this.openSourceAt(p).catch(e => new Notice('Не удалось открыть источник: ' + e.message)));
+    // buttons of the drill: obsidian://study-generate?vault=…&tri=T2&code=AML&mode=missed|topic&beyond=0|1&… queues new questions
+    this.registerObsidianProtocolHandler('study-generate', p => this.queueReview(p).catch(e => new Notice('Не удалось поставить вопросы в очередь: ' + e.message)));
     this.gemini = new Gemini(this); this.tasks = new Tasks(this); this.index = new Index(this);
     await this.gemini.load();
     this.gemini.jobs = this.gemini.jobs.filter(j => j.type !== 'embed' && j.type !== 'qref');
@@ -799,6 +887,21 @@ module.exports = class StudyPipeline extends Plugin {
       if (lines.length) this.gemini.add('topics', `topics:${folder}:${kind}:${lines.map(l => l.split(':')[0]).join(',')}`, { folder, kind, code: s.code, course: s.name, text: lines.join('\n') }, 4);
     }
   }
+  // new questions by mistakes ("module~hash~chosen option", comma separated) or by topic; anyone can open such a link, so check everything
+  async queueReview(p) {
+    const tri = String(p.tri || ''), code = String(p.code || ''), mode = p.mode === 'missed' ? 'missed' : 'topic', beyond = p.beyond === '1';
+    if (!/^T\d$/.test(tri) || !/^[A-Za-z0-9]+$/.test(code) || !(await this.app.vault.adapter.exists(`_bank/${tri}/${code}`))) throw new Error('неизвестный предмет');
+    const topic = String(p.topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    const missed = String(p.missed || '').split(',').map(x => x.split('~')).filter(x => x.length === 3).slice(0, 12).map(([mod, hash, k]) => ({ mod, hash, chosen: k === '' ? -1 : +k }));
+    if (mode === 'missed' ? !missed.length : topic.length < 3) throw new Error(mode === 'missed' ? 'нет ошибок' : 'не указана тема');
+    if (this.gemini.jobs.filter(j => /^(review|check)$/.test(j.type) && /pending|running/.test(j.status)).length >= 3) throw new Error('уже ждут три запроса');
+    const at = Date.now(), id = at.toString(36), subj = await this.tasks.readJson(`_bank/${tri}/${code}/_subject.json`, {});
+    const count = Math.min(20, Math.max(5, +p.count || 10));
+    this.gemini.add('review', `review:${id}`, { id, at, tri, code, course: subj.name || code, mode, beyond, topic: mode === 'topic' ? topic : '', missed: mode === 'missed' ? missed : [], count }, 1);
+    this.log(`queued ${count} new ${code} questions (${mode === 'missed' ? missed.length + ' mistakes' : topic}${beyond ? ', beyond the lectures' : ''})`);
+    new Notice(!this.settings.geminiKey ? 'В очереди, но не задан ключ Gemini (Settings → Study pipeline).' : this.settings.paused ? 'В очереди, но очередь Gemini на паузе.' : `Gemini пишет ${count} вопросов по ${code}. Obsidian сообщит, когда они будут готовы.`, 8000);
+    return id;
+  }
   async queueQuestions(force) {
     const a = this.app.vault.adapter, files = [];      // list from disk: split just rewrote these files
     if (await a.exists('Weeks')) for (const d of (await a.list('Weeks')).folders) files.push(...(await a.list(d)).files.filter(f => f.endsWith('.json')));
@@ -952,7 +1055,7 @@ class SettingsTab extends PluginSettingTab {
       const del = grid.createEl('button', { cls: 'clickable-icon', text: '✕' }); del.title = 'Remove'; del.onclick = () => { s.models.splice(i, 1); save(); this.display(); };
     });
     new Setting(c).addButton(b => b.setButtonText('Add model').onClick(() => { s.models.push({ id: 'gemini-flash-lite-latest', role: 'bulk', rpm: 10, tpm: 250000, rpd: 100, enabled: false }); save(); this.display(); }));
-    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', answer: 'Answers in search' };
+    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', answer: 'Answers in search' };
     for (const k of Object.keys(roleName).filter(k => k in DEFAULTS.roles).concat(Object.keys(DEFAULTS.roles).filter(k => !(k in roleName))))
       new Setting(c).setName(roleName[k] || k).setDesc('Which models are tried first.').addDropdown(d => d.addOptions({ quality: 'Flash first (better)', bulk: 'Flash-Lite first (more per day)' }).setValue(s.roles[k]).onChange(v => { s.roles[k] = v; save(); }));
     new Setting(c).setName('Parallel requests').addSlider(x => x.setLimits(1, 8, 1).setValue(s.maxParallel).setDynamicTooltip().onChange(v => { s.maxParallel = v; save(); }));

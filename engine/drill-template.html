@@ -81,6 +81,10 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outlin
 .topic span{font:500 12px var(--f-mono);color:var(--muted);white-space:nowrap}
 .topic.sel{border-color:var(--accent);background:var(--accent-soft)}
 .star{color:#c08a00}
+.gen{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.gen input[type=search]{margin:0;flex:1 1 260px;width:auto}
+.gen .btn:disabled{opacity:.5}
+.genmsg{font-size:14px;color:var(--muted);margin:10px 0 0}
 input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);margin:10px 0 6px}
 .words .word{padding:10px 0;border-top:1px solid var(--line);font-size:15px}
 .link{background:none;border:0;color:var(--accent);font-weight:600;padding:0}
@@ -94,6 +98,7 @@ input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid 
 .m{font-size:1.06em;white-space:normal}
 .nb{white-space:nowrap}
 .m svg{overflow:visible;display:inline-block}
+.m svg svg{overflow:hidden}
 .m.d{display:block;text-align:center;margin:.5em 0;overflow-x:auto;overflow-y:hidden}
 .m.w{display:inline-block;max-width:100%;overflow-x:auto;overflow-y:hidden;vertical-align:middle}
 </style>
@@ -127,7 +132,8 @@ const fmt=s=>{s=String(s??'');let out='',at=0;
     if(!d&&!(f&&f[2])){
       pre=(/[(\[«“„"]+$/.exec(text)||[''])[0]; text=text.slice(0,text.length-pre.length);
       post=(/^[,.;:?!)\]»”"%…]+/.exec(s.slice(at))||[''])[0]; at+=post.length;
-      const i=f?h.indexOf('</svg>')+6:h.length, j=f?h.lastIndexOf('<svg'):0;
+      // pieces are the outer <svg>s; a tall bracket has its own <svg> inside and must not be cut there
+      let i=0,j=0,dep=0; if(f){for(const s of h.matchAll(/<svg|<\/svg>/g)){if(s[0]==='<svg'){if(!dep++) j=s.index}else if(!--dep&&!i) i=s.index+6}} else i=h.length;
       if(pre||post) h=j<i?nb(esc(pre)+h+esc(post)):(pre?nb(esc(pre)+h.slice(0,i)):h.slice(0,i))+h.slice(i,j)+(post?nb(h.slice(j)+esc(post)):h.slice(j));
     }
     out+=esc(text)+(f?`<span class="m${d?' d':f[2]?' w':''}" role="img" aria-label="${esc(pre+f[1]+post)}">${h}</span>`:h);}
@@ -137,7 +143,7 @@ const plain=s=>String(s??'').replace(TEX,(_,a,b)=>(MATH[(a==null?'D':'I')+(a??b)
 const hay=q=>q.hay??=(t=>{const p=plain(t);return (p+' '+p.normalize('NFKC')+(p===t?'':' '+t)).toLowerCase()})(q.q+' '+q.answer+' '+(q.why||''));
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
 const L='ABCDEFGH';
-const KIND={lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',other:'Другое'};
+const KIND={review:'По ошибкам и темам (Gemini)',lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',other:'Другое'};
 const app=document.getElementById('app');
 
 // flatten: every question gets a stable id = module id + index
@@ -151,6 +157,22 @@ const T=()=>BANK.trimesters[tri], S=()=>T().subjects[subj];
 const all=()=>S().modules.flatMap(m=>m.questions);
 const MK=()=>'drill-missed:'+tri+':'+subj;
 const missed=()=>new Set(ls.get(MK(),[]));
+// which wrong option was chosen last: {question id: index in q.options}; new questions are written against that misunderstanding
+const WK=()=>'drill-wrong:'+tri+':'+subj;
+// short fingerprint of a question text; the plugin computes the same one (qhash in main.js)
+const qhash=s=>{let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return (h>>>0).toString(36)};
+// ---- new questions: a link to the Obsidian plugin, which asks Gemini and rebuilds this file
+let BEYOND=ls.get('drill-beyond',false), topicText='';
+function askNew(mode,qs){
+  const w=ls.get(WK(),{}), p={vault:BANK.vault,tri,code:subj,mode,beyond:BEYOND?1:0,count:LEN===10?10:20};
+  if(mode==='missed') p.missed=qs.slice(-12).map(q=>[q.mod.id.split('/').pop(),qhash(q.q),w[q.id]??''].join('~')).join(',');
+  else p.topic=topicText.trim().slice(0,200);
+  location.href='obsidian://study-generate?'+Object.entries(p).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+  document.querySelectorAll('.genmsg').forEach(e=>e.textContent='Запрос передан в Obsidian. Когда он сообщит, что вопросы готовы, обнови эту страницу.');
+}
+const scopeBtns=()=>`<button class="len" data-by="0" aria-pressed="${!BEYOND}">По лекциям</button><button class="len" data-by="1" aria-pressed="${BEYOND}">Вне лекций</button>`;
+const bindScope=()=>app.querySelectorAll('[data-by]').forEach(b=>b.onclick=()=>{BEYOND=b.dataset.by==='1';ls.set('drill-beyond',BEYOND);
+  app.querySelectorAll('[data-by]').forEach(x=>x.setAttribute('aria-pressed',(x.dataset.by==='1')===BEYOND));});
 const cut=a=>LEN==='all'?a:a.slice(0,LEN);
 
 const triSel=document.getElementById('tri');
@@ -172,7 +194,7 @@ function header(){
 function home(){
   run=null; header();
   const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length;
-  const byKind={};
+  const byKind={}, byId=new Map(qs.map(q=>[q.id,q])), lost=[...ms].map(i=>byId.get(i)).filter(Boolean);
   S().modules.forEach(m=>(byKind[m.kind||'other']??=[]).push(m));
   const fmt=S().format&&S().format.length?`<section class="panel"><div class="eyebrow">Формат экзамена</div><div class="fmt">${S().format.map(r=>`<span class="n">${esc(r[0])}</span><span>${esc(r[1])}</span><span class="p">${esc(r[2]||'')}</span>`).join('')}</div></section>`:'';
   app.innerHTML=`<div style="display:grid;gap:18px">
@@ -184,8 +206,21 @@ function home(){
     <button class="mode" data-m="picked" ${picked.size?'':'disabled'}><b>Выбранные модули</b><span>${picked.size?picked.size+' мод. · Shift+клик по модулю, чтобы добавить':'Shift+клик по модулям ниже, чтобы собрать свой набор'}</span></button>
     <button class="mode" data-m="gloss"><b>Шпаргалка</b><span>Все ответы с объяснениями, с поиском</span></button>
   </div>
+  ${BANK.vault?`<section class="panel"><div class="eyebrow">Новые вопросы от Gemini</div>
+    <div class="gen">${scopeBtns()}<button class="btn" id="genMiss" ${lost.length?'':'disabled'}>По моим ошибкам${lost.length?' ('+Math.min(12,lost.length)+')':''}</button></div>
+    <div class="gen"><input type="search" id="genTopic" maxlength="200" placeholder="Тема, например: перенос атак" value="${esc(topicText)}"><button class="btn" id="genGo">По теме</button></div>
+    <p class="genmsg">${lost.length>12?'Берутся последние 12 ошибок. ':''}Нужен открытый Obsidian. Вопросы вне лекций не привязаны к материалам курса.</p></section>`:''}
   ${Object.entries(byKind).map(([k,mods])=>`<section class="panel"><div class="eyebrow">${esc(KIND[k]||k)}</div><div class="topics">${mods.map(m=>`<button class="topic${picked.has(m.id)?' sel':''}" data-mod="${esc(m.id)}">${esc(m.title)}<span>${m.questions.some(q=>q.star)?'★ ':''}${m.questions.length}</span></button>`).join('')}</div></section>`).join('')}
   ${fmt}</div>`;
+  if(BANK.vault){
+    bindScope();
+    const inp=document.getElementById('genTopic'), go=document.getElementById('genGo');
+    if(!topicText&&picked.size) inp.value=topicText=S().modules.filter(m=>picked.has(m.id)).map(m=>m.title).join('; ').slice(0,200);
+    const upd=()=>{topicText=inp.value;go.disabled=topicText.trim().length<3}; upd(); inp.oninput=upd;
+    inp.onkeydown=e=>{if(e.key==='Enter'&&!go.disabled) go.click()};
+    go.onclick=()=>askNew('topic');
+    document.getElementById('genMiss').onclick=()=>askNew('missed',lost);
+  }
   app.querySelectorAll('[data-len]').forEach(b=>b.onclick=()=>{const n=b.dataset.len;LEN=n==='all'?'all':+n;ls.set('drill-len',LEN);home();});
   app.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>start(b.dataset.m));
   app.querySelectorAll('[data-mod]').forEach(b=>b.onclick=e=>{
@@ -235,7 +270,8 @@ function pick(k){
   const c=run.cur; if(c.done) return; c.done=true;
   const chosen=c.opts[k], ok=chosen===c.q.answer, ms=missed();
   run.ans.push({q:c.q,chosen,ok});
-  ok?ms.delete(c.q.id):ms.add(c.q.id); ls.set(MK(),[...ms]);
+  const w=ls.get(WK(),{}); ms.delete(c.q.id); delete w[c.q.id];
+  if(!ok){ms.add(c.q.id);w[c.q.id]=c.q.options.indexOf(chosen)} ls.set(MK(),[...ms]); ls.set(WK(),w);
   app.querySelectorAll('.opt').forEach((b,i)=>{b.disabled=true;
     if(c.opts[i]===c.q.answer) b.classList.add('right'); else if(i===k) b.classList.add('wrong');});
   document.getElementById('fb').innerHTML=`<div class="why"><strong>${ok?'Верно.':'Ответ: '+fmt(c.q.answer)}</strong>${fmt(c.q.why||'')}${c.q.src?`<span class="src">Источник: ${esc(c.q.src)}</span>`:''}</div>${matBlock(c.q)}`;
@@ -250,9 +286,11 @@ function finish(){
     <div class="score">${right}<small> / ${a.length}</small></div>
     <p class="sub">${a.length?Math.round(right/a.length*100)+'% верно':'Нет ответов'}</p>
     <div class="row" style="justify-content:flex-start">${wrong.length?'<button class="btn main" id="again">Повторить ошибки</button>':''}<button class="btn" id="home">К режимам</button></div>
+    ${wrong.length&&BANK.vault?`<div class="gen">${scopeBtns()}<button class="btn" id="genMiss">Новые вопросы по этим ошибкам</button></div><p class="genmsg"></p>`:''}
     ${wrong.length?`<div class="review">${wrong.map(x=>`<div class="rv"><div>${fmt(x.q.q)}</div><div><span class="y">${fmt(x.chosen)}</span> → <span class="a">${fmt(x.q.answer)}</span></div><div class="w">${fmt(x.q.why||'')}</div></div>`).join('')}</div>`:''}
   </section>`;
   document.getElementById('home').onclick=home;
+  if(wrong.length&&BANK.vault){bindScope();document.getElementById('genMiss').onclick=()=>askNew('missed',wrong.map(x=>x.q));}
   const ag=document.getElementById('again'); if(ag) ag.onclick=()=>begin('retry',shuffle(wrong.map(x=>x.q)));
 }
 
