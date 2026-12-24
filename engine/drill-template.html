@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -181,7 +181,7 @@ const U={
   maskHint:'Choose a blank, then an option for it.',orderHint:'Click the steps in the correct order. Click a step again to take it back.',partial:(a,b)=>`${a} of ${b} places are right.`,order:'Correct order:',
   src:'Source: ',mat:'Material: ',page:'p.',cell:'cell',line:'line',open:'Open this place in the source',orig:'Show the original',trans:'Show the translation',
   pct:n=>n+'% correct',none:'No answers',again:'Repeat the mistakes',home:'Back to modes',back:'← Back',search:'Search questions, answers and explanations',more:n=>`…${n} more, narrow the search`,nothing:'Nothing found.'}};
-let LANG=ls.get('drill-lang','ru'), ORIG=ls.get('drill-orig',false), view=()=>home(); if(!U[LANG]) LANG='ru';
+let LANG=ls.get('drill-lang','en'), ORIG=ls.get('drill-orig',false), view=()=>home(); if(!U[LANG]) LANG='en';
 const t=(k,...a)=>{const v=U[LANG][k];return typeof v==='function'?v(...a):v??k};
 
 // three kinds of questions: choice (options, answer), type "mask" (text with [_1_], blanks), type "order" (steps in the right order)
