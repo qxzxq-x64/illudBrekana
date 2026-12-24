@@ -1,10 +1,12 @@
 /* The student's own questions: typed in, or read from a photo with the OCR of Windows (ocr.ps1, offline).
  *
- *  draft    photo -> OCR lines -> question + options, corrected by the student in the form
+ *  draft    photo -> Gemini (prompts/photo.json) -> question + options. Clearly read, complete questions are sent on at
+ *           once; the unclear ones, and all text read by Windows, are corrected by the student in the form.
+ *           The OCR of Windows runs first: a quiz in progress is never sent, and without Gemini its text is used
  *  waiting  .moodlecanvas/own.json; Gemini chooses the right option and explains it (job "solve"), then a second
  *           request solves the question again without seeing that answer (job "solve2", prompt "check")
  *  bank     both agree -> _bank/<T>/<CODE>/own.json (kind "own"); otherwise the student marks the answer
- * The tab never shows Gemini's answer: the student meets it in the drill, after answering. Photos are not kept.
+ * The section (in the main tab) never shows Gemini's answer: the student meets it in the drill, after answering. Photos are not kept.
  */
 'use strict';
 const path = require('path');
@@ -12,6 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const child = require('child_process');
 
+const SHARP = 0.22;                                              // below this the letters of a photo are smeared
 const L = 'ABCDEFGH', FILE = '.moodlecanvas/own.json', MAX = 6;
 const RU = /(?:^|\s)(?:и|в|на|что|не|для|это|из|при|как|какой|какая|какое|какие|чему|по|с|от)(?=\s|$)/gi;
 const EN = /\b(?:the|of|is|are|and|which|what|to|a|an|in|for|with|does|how|it|by)\b/gi;
@@ -32,26 +35,54 @@ function bestText(results) {
   return n(t.ru, RU) > n(t.en, EN) ? t.ru : t.en;
 }
 // "a) text" / "В. text" -> options, "2. text" -> next question, other lines continue the previous one
+const ends = s => /[?:]$/.test(s);
 function parse(text) {
   const out = []; let q = null, last = null;
   const abc = { lat: 'abcdefgh', cyr: 'абвгдежз' }, look = { 'а': 'a', 'в': 'b', 'с': 'c', 'е': 'e' };
   for (const raw of String(text || '').split(/\r?\n/)) {
     const s = raw.trim(); if (!s) continue;
-    const o = s.match(/^(?:[○◯●•©]\s*)?\(?([A-Ha-hА-ЗСа-зс])[.)](?:\s+|$)(.*)$/), num = s.match(/^(?:\d{1,3}|[lI])[.)]\s+(.*)$/);
+    const mark = s.match(/^(?:[○◯●•◦⚪⚫☐□]\s*|[©®OОoо0]\s+)(?!\(?[A-Ha-hА-За-з][.)]\s)(.+)$/);
+    if (mark && q && !q.lat && !q.cyr && (q.bul || !q.options.length) && q.options.length < MAX) { q.bul = true; q.options.push(mark[1]); last = 'o'; continue; }
+    const o = s.match(/^(?:[○◯●•©OОoо0]\s*)?\(?([A-Ha-hА-ЗСа-зс])[.)](?:\s+|$)(.*)$/), num = s.match(/^(?:\d{1,3}|[lI])[.)]\s+(.*)$/);
     if (o && q) {
       const c = o[1].toLowerCase(), n = q.options.length;
       let i = abc.lat.indexOf(c);
-      if (i < 0) { i = abc.cyr.indexOf(c); if (look[c] && (q.lat || i < 0)) i = abc.lat.indexOf(look[c]); } else q.lat = true;
+      if (i < 0) { i = abc.cyr.indexOf(c); if (look[c] && (q.lat || i < 0)) i = abc.lat.indexOf(look[c]); q.cyr = true; } else q.lat = true;
       if (i >= n && i < MAX) {
         while (q.options.length < i) q.options.push('');           // a letter the OCR missed stays visible as an empty field
         q.options.push(o[2]); last = 'o'; continue;
       }
     }
-    if (num && (!q || q.options.length)) { q = { q: num[1], options: [] }; out.push(q); last = 'q'; continue; }
-    if (!q) { q = { q: s, options: [] }; out.push(q); last = 'q'; continue; }
-    if (last === 'o') q.options[q.options.length - 1] = (q.options[q.options.length - 1] + ' ' + s).trim(); else q.q += ' ' + s;
+    if (num && (!q || q.options.length || q.tail.length > 1)) { q = { q: num[1], options: [], head: [num[1]], tail: [] }; if (ends(num[1])) q.open = true; out.push(q); last = 'q'; continue; }
+    if (!q) { q = { q: s, options: [], head: [s], tail: [], open: ends(s) }; out.push(q); last = 'q'; continue; }
+    if (last === 'o') q.options[q.options.length - 1] = (q.options[q.options.length - 1] + ' ' + s).trim();
+    else { q.q += ' ' + s; if (q.open) q.tail.push(s); else { q.head.push(s); q.open = ends(s); } }
   }
-  return out.map(({ q, options }) => ({ q, options }));
+  // no letters recognised: the 2-6 lines after "...?" or "...:" are the options
+  return out.map(({ q, options, head, tail }) => !options.length && tail.length >= 2 && tail.length <= MAX ? { q: head.join(' '), options: tail } : { q, options });
+}
+// the same question photographed twice differs in a few letters; other numbers make it another question
+const plain = d => [d.q, ...d.options.map(o => o.trim()).filter(Boolean).sort()].join(' ').toLowerCase().replace(/ё/g, 'е');
+function same(a, b) {
+  const x = plain(a), y = plain(b); if (x === y) return true;
+  const nums = s => (s.match(/[-−]?\d+(?:[.,]\d+)?/g) || []).sort().join(' ');
+  if (nums(x) !== nums(y)) return false;
+  const grams = s => { const t = s.replace(/[^\p{L}\p{N}=<>+*/^-]+/gu, ' ').trim(), g = new Map(); for (let i = 0; i < t.length - 2; i++) { const k = t.slice(i, i + 3); g.set(k, (g.get(k) || 0) + 1); } return g; };
+  const g = grams(x), h = grams(y), n = m => [...m.values()].reduce((p, c) => p + c, 0); let c = 0;
+  for (const [k, v] of g) c += Math.min(v, h.get(k) || 0);
+  return n(g) + n(h) > 0 && 2 * c / (n(g) + n(h)) >= 0.88;
+}
+// a quiz attempt that is still running is not practice material
+const LIVE = /time left|not yet answered|finish attempt|answer saved|оставшееся время|осталось времени|пока нет ответа|ответ сохранен|закончить попытку|завершить попытку/i;
+const liveQuiz = text => LIVE.test(String(text || '').replace(/ё/g, 'е'));
+// 0..1: how steep the sharpest edges are compared with the contrast of the photo (grey = one byte per pixel)
+function sharpness(grey, w, h) {
+  const hist = new Uint32Array(256), edge = new Uint32Array(256); let n = 0;
+  for (const v of grey) hist[v]++;
+  for (let y = 0; y < h; y++) for (let x = 1; x < w; x++) { edge[Math.abs(grey[y * w + x] - grey[y * w + x - 1])]++; n++; }
+  const at = (a, total, p) => { let c = 0; for (let i = 0; i < 256; i++) { c += a[i]; if (c >= total * p) return i; } return 255; };
+  const contrast = at(hist, grey.length, 0.998) - at(hist, grey.length, 0.002);
+  return contrast < 12 ? 0 : Math.min(1, at(edge, n, 0.998) / contrast);
 }
 function problem(d) {
   const o = d.options.map(x => x.trim());
@@ -87,6 +118,8 @@ class Own {
   bankFile(x) { return `_bank/${x.tri}/${x.code}/own.json`; }
   async saved(s) { return (await this.p.tasks.readJson(this.bankFile(s), {})).questions || []; }
 
+  async known(s) { return [...await this.saved(s), ...(await this.list()).filter(q => q.code === s.code && q.tri === s.tri)]; }
+
   // ---- OCR
   ocr(png) {
     if (process.platform !== 'win32') return Promise.reject(new Error('text recognition works only on Windows; you can type the text instead'));
@@ -109,10 +142,29 @@ class Own {
     }).finally(() => fs.rmSync(tmp, { force: true }));
   }
 
+  // {live} | {questions, by: 'gemini' | 'windows', why}; jpeg = the same photo for Gemini
+  async readPhoto(png, jpeg, course) {
+    let text = null, ocrError = null;
+    try { text = await this.ocr(png); } catch (e) { ocrError = e; }
+    if (liveQuiz(text)) return { live: true };
+    const g = this.p.gemini; let why = !this.p.settings.geminiKey ? 'no API key' : g.offlineUntil > Date.now() ? 'no connection' : '';
+    if (!why) try {
+      const pr = this.p.tasks.prompt('photo');
+      const r = await g.photoNow({ system: pr.system, schema: pr.schema, est: 4000, parts: [{ data: jpeg.toString('base64'), mime: 'image/jpeg' }, { text: pr.instruction.replace('{{course}}', () => course) }] });
+      if (r.quiz_in_progress) return { live: true };
+      return { by: 'gemini', questions: (r.questions || []).filter(x => x && String(x.q || '').trim()).map(x => {
+        const o = (x.options || []).map(s => String(s).trim()).filter(Boolean);
+        return { q: String(x.q).trim(), options: o.slice(0, MAX), msg: o.length > MAX ? `The photo has ${o.length} options, only ${MAX} are kept.` : x.unclear ? 'Part of the photo was hard to read: compare it.' : '' };
+      }) };
+    } catch (e) { why = String(e.message).split('\n')[0].slice(0, 120); this.p.log('Gemini ✗ photo: ' + why); }
+    if (text == null) throw ocrError;
+    return { by: 'windows', why, questions: parse(text) };
+  }
+
   // ---- questions
   async add(s, d) {
     const x = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), tri: s.tri, code: s.code, course: s.name, q: d.q.trim(), options: d.options.map(o => o.trim()), status: 'waiting', at: Date.now() };
-    const dup = (await this.saved(s)).some(q => q.q === x.q) || (await this.list()).some(q => q.q === x.q && q.code === x.code && q.tri === x.tri);
+    const dup = (await this.known(s)).some(q => same(q, x));
     if (dup) throw new Error('this question already exists');
     await this.change(items => { items.push(x); });
     this.p.later('own', () => this.queue(), 20000);               // several questions in a row share one request
@@ -192,56 +244,98 @@ class Own {
 }
 
 module.exports = function (obsidian) {
-const { ItemView, Notice } = obsidian;
-const OWN_VIEW = 'study-pipeline-own';
+const { Component, Notice } = obsidian;
 
-class OwnView extends ItemView {
-  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.drafts = []; }
-  getViewType() { return OWN_VIEW; }
-  getDisplayText() { return 'Own questions'; }
-  getIcon() { return 'list-plus'; }
-  async onOpen() {
-    const c = this.contentEl, own = this.plugin.own; c.empty(); c.addClass('sp-own');
+// a section of the main tab (PanelView); it keeps its element, so redrawing the tab does not lose the drafts
+class OwnSection extends Component {
+  constructor(plugin, el) { super(); this.plugin = plugin; this.contentEl = el; this.drafts = []; }
+  onload() { this.open().catch(e => this.contentEl.setText('Own questions: ' + e.message)); }
+  async open() {
+    const c = this.contentEl, own = this.plugin.own; c.empty(); c.addClass('sp-own'); const b = this.plugin.section(c, 'Own questions', 'list-plus');
     this.subs = await own.subjects();
-    if (!this.subs.length) { c.createDiv({ text: 'The question bank needs at least one subject first.' }); return; }
-    const bar = c.createDiv('sp-row sp-wrap');
+    if (!this.subs.length) { b.createDiv({ text: 'The question bank needs at least one subject first.' }); return; }
+    const bar = b.createDiv('sp-row sp-wrap');
     this.sel = bar.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Subject' } });
     this.subs.forEach((s, i) => this.sel.createEl('option', { value: String(i), text: `${s.code} (${s.tri})` }));
     this.sel.onchange = () => this.refresh();
-    const file = c.createEl('input', { type: 'file', attr: { accept: 'image/png,image/jpeg,image/webp,image/bmp', multiple: 'true', hidden: 'true' } });
-    file.onchange = async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await this.read(f); };
+    const file = b.createEl('input', { type: 'file', attr: { accept: 'image/png,image/jpeg,image/webp,image/bmp', multiple: 'true', hidden: 'true' } });
+    file.onchange = async () => { const fs = [...file.files]; file.value = ''; await this.readAll(fs); };
     bar.createEl('button', { text: 'Choose photos', cls: 'mod-cta' }).onclick = () => file.click();
     bar.createEl('button', { text: 'Type a question' }).onclick = () => { this.drafts.unshift({ q: '', options: ['', '', '', ''] }); this.drawDrafts(); };
-    this.info = c.createDiv({ cls: 'sp-muted', text: 'Photos of your notes, a textbook or a problem sheet: choose them, drop them here or paste with Ctrl+V. The text is read on this computer and the photo is not kept.' });
-    this.box = c.createDiv(); this.lists = c.createDiv();
-    this.registerDomEvent(c, 'paste', e => { const f = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (f.length) { e.preventDefault(); (async () => { for (const x of f) await this.read(x); })(); } });
+    this.info = b.createDiv({ cls: 'sp-muted', text: 'Photos of your notes, a textbook or a problem sheet: choose them, drop them here or paste with Ctrl+V. Gemini reads and solves them, so the photo is sent to Google; without a connection Windows reads the text here. The plugin does not keep the photo.' });
+    this.box = b.createDiv(); this.lists = b.createDiv();
+    this.registerDomEvent(c, 'paste', e => { const f = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (f.length) { e.preventDefault(); this.readAll(f); } });
     this.registerDomEvent(c, 'dragover', e => e.preventDefault());
-    this.registerDomEvent(c, 'drop', e => { e.preventDefault(); (async fs => { for (const x of fs) await this.read(x); })([...e.dataTransfer.files].filter(f => f.type.startsWith('image/'))); });
-    c.tabIndex = -1; c.focus();
+    this.registerDomEvent(c, 'drop', e => { e.preventDefault(); this.readAll([...e.dataTransfer.files].filter(f => f.type.startsWith('image/'))); });
+    c.tabIndex = -1;
     own.onChange = () => this.refresh();
     await this.refresh();
   }
-  async onClose() { this.plugin.own.onChange = null; }
+  onunload() { this.plugin.own.onChange = null; }
   sub() { return this.subs[+this.sel.value]; }
-  // the photo as PNG: upright, on white, big enough for the OCR
-  async png(blob) {
-    const b = await createImageBitmap(blob), k = Math.min(3, Math.max(0.2, 2600 / Math.max(b.width, b.height)));
+  // the photo upright, on white: a big PNG for the OCR, a smaller JPEG for Gemini
+  async image(blob, side, type) {
+    const b = await createImageBitmap(blob), k = Math.min(type === 'image/jpeg' ? 1 : 3, side / Math.max(b.width, b.height));
     const cv = document.createElement('canvas'); cv.width = Math.round(b.width * k); cv.height = Math.round(b.height * k);
     const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.imageSmoothingQuality = 'high'; g.drawImage(b, 0, 0, cv.width, cv.height); b.close();
-    return Buffer.from(await (await new Promise(r => cv.toBlob(r, 'image/png'))).arrayBuffer());
+    return Buffer.from(await (await new Promise(r => cv.toBlob(r, type, 0.92))).arrayBuffer());
   }
-  async read(blob) {
-    this.info.setText('Reading the photo…');
-    try {
-      const found = parse(await this.plugin.own.ocr(await this.png(blob)));
-      if (!found.length) { this.info.setText('No text found. Try a closer, straighter photo.'); return; }
-      this.drafts.unshift(...found.map(d => ({ q: d.q, options: d.options.length ? d.options : ['', '', ''] })));
-      this.info.setText(`Questions found: ${found.length}. Compare them with the photo: formulas and short options (0, 1, x) are often misread.`);
-      this.drawDrafts();
-    } catch (e) { this.info.setText('Could not read the photo: ' + e.message); }
+  // sharpness at the size of the photo itself (at most 1600 px): enlarging would blur every edge
+  async sharp(blob) {
+    const b = await createImageBitmap(blob), k = Math.min(1, 1600 / Math.max(b.width, b.height)), w = Math.max(2, Math.round(b.width * k)), h = Math.max(1, Math.round(b.height * k));
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const g = cv.getContext('2d', { willReadFrequently: true }); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.imageSmoothingQuality = 'high'; g.drawImage(b, 0, 0, w, h); b.close();
+    const d = g.getImageData(0, 0, w, h).data, grey = new Uint8Array(w * h);
+    for (let i = 0; i < grey.length; i++) grey[i] = (d[4 * i] * 77 + d[4 * i + 1] * 150 + d[4 * i + 2] * 29) >> 8;
+    return sharpness(grey, w, h);
+  }
+  readAll(files, force) {
+    const r = (this.reading || Promise.resolve()).then(() => this.readBatch(files, force));
+    this.reading = r.catch(e => { this.info.setText('Could not read the photos: ' + e.message); });
+    return this.reading;
+  }
+  async readBatch(files, force) {
+    if (!files.length) return;
+    const own = this.plugin.own, blurred = [], notes = []; let found = 0, dups = 0, live = 0, none = 0, local = 0, sent = 0, why = ''; const s = this.sub();
+    for (const [i, f] of files.entries()) {
+      this.info.setText(`Reading photo ${i + 1} of ${files.length}…`);
+      try {
+        if (!force && await this.sharp(f) < SHARP) { blurred.push(f); continue; }
+        const r = await own.readPhoto(await this.image(f, 2600, 'image/png'), await this.image(f, 2000, 'image/jpeg'), s.name);
+        if (r.live) { live++; continue; }
+        if (r.by === 'windows') { local++; why = r.why; }
+        const qs = r.questions, known = await own.known(s); if (!qs.length) { none++; continue; }
+        for (const d of qs) {
+          if (known.some(k => same(k, d)) || this.drafts.some(k => same(k, d))) { dups++; continue; }
+          if (r.by === 'gemini' && !d.msg && !problem(d)) {
+            try { await own.add(s, d); sent++; found++; } catch (e) { if (/already exists/.test(e.message)) dups++; else throw e; }
+            continue;
+          }
+          this.drafts.push({ q: d.q, options: d.options.length ? d.options : ['', '', ''], msg: d.msg }); found++;
+        }
+      } catch (e) { notes.push(`${f.name || 'photo'}: ${e.message}`); }
+    }
+    this.info.setText([`Questions found: ${found}.`, sent && `Sent to Gemini for solving: ${sent}. They appear in the drill once two solutions agree.`,
+      found > sent && `To check in the form below: ${found - sent}.`,
+      local && `Read by Windows instead of Gemini (${why}): ${local}. Check the options.`,
+      dups && `Repeated questions skipped: ${dups}.`, none && `Photos without questions: ${none}.`, live && `Photos of a quiz in progress skipped: ${live}.`,
+      blurred.length && `Blurred photos skipped: ${blurred.map(f => f.name || 'photo').join(', ')}. Take them again, closer and in focus.`, ...notes].filter(Boolean).join(' '));
+    if (blurred.length) this.info.createEl('button', { text: 'Read the blurred ones anyway' }).onclick = () => this.readAll(blurred, true);
+    this.drawDrafts();
+  }
+  // every complete draft goes to Gemini; the others stay in the form with the reason
+  async addAll() {
+    const s = this.sub(); let n = 0;
+    for (const d of [...this.drafts]) {
+      d.msg = problem(d); if (d.msg) continue;
+      try { await this.plugin.own.add(s, d); this.drafts.splice(this.drafts.indexOf(d), 1); n++; } catch (e) { d.msg = 'Not added: ' + e.message; }
+    }
+    this.info.setText(`Sent to Gemini: ${n}.${this.drafts.length ? ` Still to correct: ${this.drafts.length}.` : ''} Each question appears in the drill once two solutions agree.`);
+    this.drawDrafts();
   }
   drawDrafts() {
     this.box.empty();
+    if (this.drafts.length > 1) this.box.createEl('button', { text: `Add all complete questions (${this.drafts.filter(d => !problem(d)).length})`, cls: 'mod-cta' }).onclick = e => { e.target.disabled = true; this.addAll(); };
     for (const d of this.drafts) {
       const card = this.box.createDiv('sp-hit sp-draft');
       const q = card.createEl('textarea', { attr: { rows: '3', placeholder: 'Question. Formulas: \\(x^2\\)', 'aria-label': 'Question' } }); q.value = d.q; q.oninput = () => { d.q = q.value; };
@@ -253,7 +347,7 @@ class OwnView extends ItemView {
       });
       const row = card.createDiv('sp-row sp-wrap');
       if (d.options.length < MAX) row.createEl('button', { text: '+ option' }).onclick = () => { d.options.push(''); this.drawDrafts(); };
-      const msg = createSpan({ cls: 'sp-muted' });
+      const msg = createSpan({ cls: 'sp-muted', text: d.msg || '' });
       row.createEl('button', { text: 'Add', cls: 'mod-cta' }).onclick = async e => {
         const bad = problem(d); if (bad) { msg.setText(bad); return; }
         e.target.disabled = true;
@@ -283,6 +377,6 @@ class OwnView extends ItemView {
     for (const q of saved) { const d = this.lists.createDiv('sp-hit'); d.createDiv({ text: q.q }); del(d.createDiv('sp-row'), () => own.removeSaved(s, q.q)); }
   }
 }
-return { Own, OwnView, OWN_VIEW };
+return { Own, OwnSection };
 };
-Object.assign(module.exports, { parse, rows, bestText, problem });
+Object.assign(module.exports, { parse, rows, bestText, problem, same, liveQuiz, sharpness });

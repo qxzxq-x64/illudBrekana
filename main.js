@@ -9,14 +9,14 @@
  *  Obsidian    measures every canvas note's exact auto-fit height, exports canvases to PNG.
  */
 'use strict';
-const { Plugin, ItemView, PluginSettingTab, Setting, Notice, requestUrl, TFile } = require('obsidian');
+const { Plugin, ItemView, PluginSettingTab, Setting, Notice, requestUrl, TFile, setIcon } = require('obsidian');
 const path = require('path');
 const fs = require('fs');
 const child = require('child_process');
 
 const SEARCH_VIEW = 'study-pipeline-search';
 let Index, SearchView;          // from search.js, loaded in onload (it needs the Obsidian API passed in)
-let OwnView, OWN_VIEW;           // from own.js
+let OwnSection;           // from own.js
 const MOODLE_VIEW = 'study-pipeline-moodle';
 const PANEL_VIEW = 'study-pipeline-panel';
 const STATE = '.moodlecanvas';
@@ -39,7 +39,7 @@ const DEFAULTS = {
     { id: 'gemini-3.6-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
     { id: 'gemini-4-hydrogen', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: false },
   ],
-  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', solve: 'quality', solve2: 'quality', translate: 'bulk', format: 'bulk', topics: 'bulk' },
+  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', solve: 'quality', solve2: 'quality', photo: 'bulk', translate: 'bulk', format: 'bulk', topics: 'bulk' },
   autoIndex: true,              // keep the local search index (bge-m3 embeddings) up to date
   embedPython: '',              // Python with torch + sentence-transformers (default ~/.study-pipeline/venv)
   autoFit: true,                // fit heights + re-layout whenever Gemini notes rebuild a course
@@ -51,6 +51,7 @@ const DEFAULTS = {
   autoTranslate: true,          // translate new drill questions (ru <-> en); a subject opts out with "translate": false in _subject.json
   autoTopics: true,             // queue week names for weeks without a topic
   paused: false,
+  folded: {},                   // folded sections of the main tab
   usage: {},                    // model -> { day, count, cooldownUntil, exhaustedDay, disabledDay }
 };
 
@@ -156,10 +157,10 @@ class PanelView extends ItemView {
   async onClose() { window.clearInterval(this.timer); }
   render() {
     const p = this.plugin, c = this.contentEl; c.empty(); c.addClass('sp-panel');
-    const sec = t => { const d = c.createDiv('sp-sec'); d.createEl('h4', { text: t }); return d; };
+    const sec = (t, icon) => p.section(c.createDiv('sp-sec'), t, icon);
     const btn = (el, t, fn, tip) => { const b = el.createEl('button', { text: t }); if (tip) b.title = tip; b.onclick = () => fn(); return b; };
 
-    const m = sec('Moodle');
+    const m = sec('Moodle', 'graduation-cap');
     const row = m.createDiv('sp-row');
     btn(row, 'Open Moodle tab', () => p.openMoodle());
     btn(row, 'List courses', () => p.listCourses().then(() => this.render()));
@@ -173,18 +174,20 @@ class PanelView extends ItemView {
     if (!(p.courseList || []).length) list.createDiv({ cls: 'sp-muted', text: `Selected: ${p.settings.selected.join(', ') || 'none'} — sign in in the Moodle tab, then List courses.` });
     const mr = m.createDiv('sp-row sp-wrap');
     btn(mr, 'Sync selected & run everything', () => p.runAll(), 'download new files, extract, queue Gemini, build canvases, fit heights, split weeks, build drill, update search');
-    btn(mr, 'Own questions', () => p.openOwn(), 'add questions from a photo or by hand');
     btn(mr, 'Search / ask', () => p.openSearch(), 'semantic search over the materials; ask Gemini');
     m.createDiv({ cls: 'sp-muted', text: 'Single steps and one-time setup: Settings → illudBrekana.' });
 
-    const g = sec('Gemini');
+    if (!this.own) this.own = this.addChild(new OwnSection(p, createDiv('sp-sec')));
+    c.appendChild(this.own.contentEl);
+
+    const g = sec('Gemini', 'sparkles');
     this.gStat = g.createDiv('sp-gstat');
     const r3 = g.createDiv('sp-row sp-wrap');
     btn(r3, p.settings.paused ? 'Resume queue' : 'Pause queue', () => { p.settings.paused = !p.settings.paused; p.saveSettings(); this.render(); });
     btn(r3, 'Retry failed', () => { p.gemini.retryFailed(); this.refresh(); });
     btn(r3, 'Clear done', () => { p.gemini.clearDone(); this.refresh(); });
 
-    const lg = sec('Log');
+    const lg = sec('Log', 'scroll-text');
     this.logEl = lg.createEl('pre', { cls: 'sp-log' });
     this.refresh();
   }
@@ -297,6 +300,13 @@ class Gemini {
   async askNow(req) {
     const r = await this.now('answer', req.est || 8000, id => this.call(id, req));
     return parseJson(r.text);
+  }
+  // a photo sent from the form: not queued, so the photo is never written to disk; a busy model is replaced once
+  async photoNow(req) {
+    for (let i = 0; ; i++) {
+      try { return parseJson((await this.now('photo', req.est, id => this.call(id, req))).text); }
+      catch (e) { if (i || !(e.status >= 500 || e.status === 429 || e instanceof SyntaxError)) throw e; }
+    }
   }
   async embed(model, texts) {
     const j = await this.http(`https://generativelanguage.googleapis.com/v1beta/models/${model}:batchEmbedContents`,
@@ -429,7 +439,7 @@ class Gemini {
     const t = this.s.transport;
     const viaInteractions = async () => {
       const body = { model, store: false, system_instruction: req.system,
-        input: req.parts.map(p => p.text != null ? { type: 'text', text: p.text } : { type: 'document', data: p.data, mime_type: p.mime }) };
+        input: req.parts.map(p => p.text != null ? { type: 'text', text: p.text } : { type: /^image\//.test(p.mime) ? 'image' : 'document', data: p.data, mime_type: p.mime }) };
       if (!noSchema) body.response_format = { type: 'text', mime_type: 'application/json', schema: req.schema };
       const j = await this.http(`${base}/interactions`, body);
       if (j.status && j.status !== 'completed') { const e = new Error(`interaction ${j.status}`); e.status = 422; throw e; }
@@ -715,7 +725,7 @@ module.exports = class StudyPipeline extends Plugin {
     const part = f => { const p = path.join(this.dir, f); delete nreq.cache[nreq.resolve(p)]; return nreq(p)(require('obsidian')); };
     ({ Index, SearchView } = part('search.js'));
     const src = part('source.js'), own = part('own.js');
-    ({ OwnView, OWN_VIEW } = own); this.own = new own.Own(this); this.Notice = Notice;
+    ({ OwnSection } = own); this.own = new own.Own(this); this.Notice = Notice;
     this.registerView(src.SOURCE_VIEW, l => new src.SourceView(l));
     // links of the drill: obsidian://study-source?vault=…&file=…&page=…&q=… opens the exact place (see source.js)
     this.openSourceAt = p => src.openSource(this.app, p);
@@ -728,8 +738,6 @@ module.exports = class StudyPipeline extends Plugin {
     this.registerView(MOODLE_VIEW, l => new MoodleView(l, this));
     this.registerView(PANEL_VIEW, l => new PanelView(l, this));
     this.registerView(SEARCH_VIEW, l => new SearchView(l, this));
-    this.registerView(OWN_VIEW, l => new OwnView(l, this));
-    this.addRibbonIcon('list-plus', 'Own questions', () => this.openOwn());
     this.addRibbonIcon('workflow', 'illudBrekana', () => this.openPanel());
     this.addRibbonIcon('search', 'Search course materials', () => this.openSearch());
     this.later('own', () => this.own.queue(), 15000);          // questions added just before Obsidian was closed
@@ -797,6 +805,15 @@ module.exports = class StudyPipeline extends Plugin {
     try { await fn(); this.log(`── ${name}: done`); }
     catch (e) { this.log(`── ${name}: FAILED ${e.message || e}`); new Notice(`illudBrekana: ${name} failed — see the panel log`); }
   }
+  // a section of the main tab: icon + title, folded by a click on the title; the state is remembered. Returns its body
+  section(el, title, icon) {
+    const h = el.createEl('h4', { cls: 'sp-sec-head', attr: { role: 'button', tabindex: '0' } }), body = el.createDiv('sp-sec-body');
+    setIcon(h.createSpan('sp-sec-icon'), icon); h.createSpan({ text: title }); setIcon(h.createSpan('sp-sec-arrow'), 'chevron-down');
+    const show = () => { const f = !!this.settings.folded[title]; el.toggleClass('is-folded', f); h.setAttr('aria-expanded', String(!f)); };
+    const flip = () => { this.settings.folded = { ...this.settings.folded, [title]: !this.settings.folded[title] }; show(); this.saveSettings(); };
+    h.onclick = flip; h.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); } };
+    show(); return body;
+  }
   async openPanel() {
     let leaf = this.app.workspace.getLeavesOfType(PANEL_VIEW)[0];
     if (!leaf) { leaf = this.app.workspace.getRightLeaf(false); await leaf.setViewState({ type: PANEL_VIEW, active: true }); }
@@ -808,9 +825,9 @@ module.exports = class StudyPipeline extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
   async openOwn() {
-    let leaf = this.app.workspace.getLeavesOfType(OWN_VIEW)[0];
-    if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: OWN_VIEW, active: true }); }
-    this.app.workspace.revealLeaf(leaf);
+    await this.openPanel();
+    const el = this.app.workspace.getLeavesOfType(PANEL_VIEW)[0]?.view.own?.contentEl;
+    if (el) { if (el.hasClass('is-folded')) el.querySelector('.sp-sec-head')?.click(); el.scrollIntoView({ block: 'start' }); el.focus(); }
   }
   async openMoodle() {
     let leaf = this.app.workspace.getLeavesOfType(MOODLE_VIEW)[0];
@@ -1145,7 +1162,7 @@ class SettingsTab extends PluginSettingTab {
       const del = grid.createEl('button', { cls: 'clickable-icon', text: '✕' }); del.title = 'Remove'; del.onclick = () => { s.models.splice(i, 1); save(); this.display(); };
     });
     new Setting(c).addButton(b => b.setButtonText('Add model').onClick(() => { s.models.push({ id: 'gemini-flash-lite-latest', role: 'bulk', rpm: 10, tpm: 250000, rpd: 100, enabled: false }); save(); this.display(); }));
-    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', solve: 'Answers to your own questions', solve2: 'Second solution of your own questions', translate: 'Translation of drill questions', answer: 'Answers in search' };
+    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', photo: 'Reading photos of your own questions', solve: 'Answers to your own questions', solve2: 'Second solution of your own questions', translate: 'Translation of drill questions', answer: 'Answers in search' };
     for (const k of Object.keys(roleName).filter(k => k in DEFAULTS.roles).concat(Object.keys(DEFAULTS.roles).filter(k => !(k in roleName))))
       new Setting(c).setName(roleName[k] || k).setDesc('Which models are tried first.').addDropdown(d => d.addOptions({ quality: 'Flash first (better)', bulk: 'Flash-Lite first (more per day)' }).setValue(s.roles[k]).onChange(v => { s.roles[k] = v; save(); }));
     new Setting(c).setName('Parallel requests').addSlider(x => x.setLimits(1, 8, 1).setValue(s.maxParallel).setDynamicTooltip().onChange(v => { s.maxParallel = v; save(); }));

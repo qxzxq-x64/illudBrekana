@@ -40,7 +40,7 @@
 .sp-src-n { font: var(--font-ui-smaller) var(--font-monospace); color: var(--text-faint); padding-top: 4px; }
 .sp-src-c pre { margin: 0; white-space: pre-wrap; }
 .sp-src-mark { background: var(--text-highlight-bg); color: inherit; border-radius: 3px; }
-.sp-own { padding: 12px 16px !important; }
+.sp-own { outline: none; }
 .sp-own > div { max-width: 860px; }
 .sp-own .sp-hit { margin: 10px 0; }
 .sp-draft textarea { width: 100%; resize: vertical; }
@@ -48,3 +48,10 @@
 .sp-draft input[type=text] { flex: 1; min-width: 0; }
 .sp-draft input.is-empty { border-color: var(--text-error); }
 .sp-pick { display: block; width: 100%; height: auto; margin: 4px 0; padding: 6px 10px; text-align: left; justify-content: flex-start; white-space: normal; }
+.sp-sec-head { display: flex; align-items: center; gap: 8px; cursor: pointer; border-radius: var(--radius-s); padding: 4px; }
+.sp-sec-head:hover { background: var(--background-modifier-hover); }
+.sp-sec-head:focus-visible { outline: 2px solid var(--interactive-accent); }
+.sp-sec-icon, .sp-sec-arrow { display: inline-flex; color: var(--text-muted); }
+.sp-sec-arrow { margin-left: auto; transition: transform .15s; }
+.is-folded > .sp-sec-head .sp-sec-arrow { transform: rotate(-90deg); }
+.is-folded > .sp-sec-body { display: none; }
