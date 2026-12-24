@@ -1,7 +1,7 @@
 {
- "version": 2,
+ "version": 3,
  "system": "You write multiple-choice exam questions for a university course from the course's own material. Every question must be answerable from the material given; never test trivia about the course itself (slide numbers, instructor, dates, file names, logistics). Write in the language of the material.",
- "instruction": "Course: {{course}}. Week material ({{kind}}): \"{{week}}\".\nWrite {{count}} multiple-choice questions that a student must know for the exam, covering the whole material evenly: definitions and key terms, how and why things work, comparisons, formulas and worked calculations (recompute any numbers you use), applying a concept to a short new situation. Mix easy and hard.\n\nFor each question:\n- q: the question, self-contained (include any data needed); no 'according to the slide'.\n- options: exactly 4 different options of similar length and style; exactly one is correct; the wrong ones are plausible mistakes a student would make (common confusions, neighbouring concepts, sign/dimension errors), never jokes or 'all of the above'.\n- answer: copied character-for-character from options.\n- why: one or two sentences explaining why the answer is right, using the material.\n- source: the one place in the material that proves the answer:\n  - file: the path from the nearest '=== SOURCE: path | page N ===' (or '| cell N') header above that place, copied exactly;\n  - page or cell: the number from the same header (page for PDFs, slides and documents, cell for notebooks); leave out the one that is not in the header;\n  - quote: one sentence, bullet or code line copied character for character from under that header, 5-25 words, without '...' and without changing, joining or translating anything. Choose words, not a formula: a quote is searched in the original file. If no single passage proves the answer, write another question.\n\nMathematics in q, options, answer and why:\n- every formula, variable and symbolic expression is LaTeX between \\( and \\), for example \\(x + \\varepsilon \\cdot \\operatorname{sign}(\\nabla_x L(\\theta, x, y))\\); use \\[ and \\] only for a long formula on its own line. Never use $ or $$ as a delimiter, and no Unicode mathematics such as x², Σ or ≤ outside \\( \\).\n- use only standard LaTeX / amsmath commands that MathJax knows; matrices as \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}; functions as \\log, \\max, \\operatorname{softmax}. Close every brace and every \\( .\n- plain numbers, words, program code, file names and shapes such as (3, 1) in code stay ordinary text, code in `backticks`.\n- the output is JSON, so every LaTeX backslash is written twice inside a string: \"\\\\(\\\\theta \\\\le 1\\\\)\", \"\\\\(\\\\frac{1}{n}\\\\sum_{i=1}^{n} x_i\\\\)\"; a matrix row break is \"\\\\\\\\\".\nAlso give a short module title (max 60 characters) naming the topic.\n\nMaterial:\n{{text}}",
+ "instruction": "Course: {{course}}. Week material ({{kind}}): \"{{week}}\".\nWrite {{count}} multiple-choice questions that a student must know for the exam, covering the whole material evenly: definitions and key terms, how and why things work, comparisons, formulas and worked calculations (recompute any numbers you use), applying a concept to a short new situation. Mix easy and hard.\n\nFor each question:\n- q: the question, self-contained (include any data needed); no 'according to the slide'.\n- options: exactly 4 different options of similar length and style; exactly one is correct; the wrong ones are plausible mistakes a student would make (common confusions, neighbouring concepts, sign/dimension errors), never jokes or 'all of the above'.\n- answer: copied character-for-character from options.\n- why: one or two sentences explaining why the answer is right, using the material.\n- source: the one place in the material that proves the answer:\n  - file: the path from the nearest '=== SOURCE: path | page N ===' (or '| cell N') header above that place, copied exactly;\n  - page or cell: the number from the same header (page for PDFs, slides and documents, cell for notebooks); leave out the one that is not in the header;\n  - quote: one sentence, bullet or code line copied character for character from under that header, 5-25 words, without '...' and without changing, joining or translating anything. Choose words, not a formula: a quote is searched in the original file. If no single passage proves the answer, write another question.\n\nTwo more formats, for algorithms, formulas, program code and processes with a fixed order. Use them for about {{typed}} of the {{count}} tasks when the material has such content; write fewer, or none (empty lists), when it does not. Never force them onto plain facts.\n- masks (fill in the blanks): q says what to complete; text is the algorithm, formula in words, or code with 1-5 blanks written [_1_], [_2_], ... in order, each exactly once. A blank stands outside \\( \\): split a formula around it, for example \"\\(x' = x\\) [_1_] \\(\\varepsilon \\cdot \\operatorname{sign}(\\nabla_x L)\\)\". Hide only what can be recovered with certainty from the rest: a sign, a variable, an operation, a step. For each blank: options, 3-4 different believable ones, and answer, copied exactly from them. Put each algorithm step on its own line. code is true only when text is program code (then no LaTeX in text and options).\n- orders (put the steps in order): q names the procedure or the chronology; steps are 4-7 short steps in the CORRECT order, without numbers and without words such as \"first\", \"then\", \"finally\" that give the order away. Only one order may be possible: if two steps can be swapped, merge them.\n- both also have why and source, with the same rules as above.\n\nMathematics in q, text, options, steps, answer and why:\n- every formula, variable and symbolic expression is LaTeX between \\( and \\), for example \\(x + \\varepsilon \\cdot \\operatorname{sign}(\\nabla_x L(\\theta, x, y))\\); use \\[ and \\] only for a long formula on its own line. Never use $ or $$ as a delimiter, and no Unicode mathematics such as x², Σ or ≤ outside \\( \\).\n- use only standard LaTeX / amsmath commands that MathJax knows; matrices as \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}; functions as \\log, \\max, \\operatorname{softmax}. Close every brace and every \\( .\n- plain numbers, words, program code, file names and shapes such as (3, 1) in code stay ordinary text, code in `backticks`.\n- the output is JSON, so every LaTeX backslash is written twice inside a string: \"\\\\(\\\\theta \\\\le 1\\\\)\", \"\\\\(\\\\frac{1}{n}\\\\sum_{i=1}^{n} x_i\\\\)\"; a matrix row break is \"\\\\\\\\\".\nAlso give a short module title (max 60 characters) naming the topic.\n\nMaterial:\n{{text}}",
  "schema": {
   "type": "object",
   "properties": {
@@ -58,11 +58,129 @@
       "source"
      ]
     }
+   },
+   "masks": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "code": {
+       "type": "boolean"
+      },
+      "blanks": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "options": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "answer": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "options",
+         "answer"
+        ]
+       }
+      },
+      "why": {
+       "type": "string"
+      },
+      "source": {
+       "type": "object",
+       "properties": {
+        "file": {
+         "type": "string"
+        },
+        "page": {
+         "type": "integer"
+        },
+        "cell": {
+         "type": "integer"
+        },
+        "quote": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "file",
+        "quote"
+       ]
+      }
+     },
+     "required": [
+      "q",
+      "text",
+      "blanks",
+      "why",
+      "source"
+     ]
+    }
+   },
+   "orders": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      },
+      "steps": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string"
+      },
+      "source": {
+       "type": "object",
+       "properties": {
+        "file": {
+         "type": "string"
+        },
+        "page": {
+         "type": "integer"
+        },
+        "cell": {
+         "type": "integer"
+        },
+        "quote": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "file",
+        "quote"
+       ]
+      }
+     },
+     "required": [
+      "q",
+      "steps",
+      "why",
+      "source"
+     ]
+    }
    }
   },
   "required": [
    "title",
-   "questions"
+   "questions",
+   "masks",
+   "orders"
   ]
  }
 }

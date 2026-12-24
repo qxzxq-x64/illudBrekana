@@ -13,6 +13,7 @@ A question nothing matches well enough gets no ref: no source is better than a w
 """
 import array, functools, glob, json, math, os, re, unicodedata, urllib.request
 
+from .bank import answer_text
 from .mathtext import plain
 
 PORT = 8766
@@ -300,21 +301,21 @@ def run(vault, log=print, only=None):
         tri, code = rel.split('/')[:2]
         files, changed = None, 0
         for q in mod.get('questions', []):
-            r = q.get('ref')
+            r, typed = q.get('ref'), {**q, 'answer': answer_text(q)} if q.get('type') else q
             if q.get('noref') or (r and (r.get('quote') or r.get('exact') or r.get('weak'))):
                 continue
             low, known = LOW['sem' if m.emb(['x']) else 'kw'], False
             if r and r.get('file') and os.path.splitext(r['file'])[1] and r.get('page') and tri != 'T2':
                 known = True
-                hit = m.best(q, [r['file']], only={'page': r['page']} if not r['file'].endswith(('.md', '.ipynb')) else None)
+                hit = m.best(typed, [r['file']], only={'page': r['page']} if not r['file'].endswith(('.md', '.ipynb')) else None)
             else:
                 files = files if files is not None else files_of(m, code, tri)
-                hit = m.best(q, files, week=mod.get('week'))
+                hit = m.best(typed, files, week=mod.get('week'))
             total += 1; changed += 1
             if hit and hit[0][0] >= low:
                 q['ref'] = m.ref(hit[0][1], hit[0][2], hit[0][3], hit[0][0])
             elif known:
-                t = m.term(q, hit) if mod.get('kind') in ('vocab', 'terms') else None
+                t = m.term(typed, hit) if mod.get('kind') in ('vocab', 'terms') else None
                 q['ref'] = m.ref(t[1], t[2], t[3], t[0]) if t else m.place_only(r); weak += not t
             else:
                 q.pop('ref', None); q['noref'] = True; none += 1

@@ -18,8 +18,14 @@ Module file
        "keep": true,      optional: do not shuffle options (e.g. "All of the above")
        "src": "...",      optional: where the answer comes from
        "ref": {...}}      optional: exact place in the course material, filled by the "locate" step (see locate.py)
+      {"type": "mask", "q": "task", "text": "text with [_1_] and [_2_]", "code": true,
+       "blanks": [{"options": ["...", "..."], "answer": "..."}, ...], "why": "..."}       fill in the blanks (never inside a formula)
+      {"type": "order", "q": "task", "steps": ["first", "second", ...], "why": "..."}      steps in the right order
     ]
   }
+Translations: _bank/<TRIMESTER>/<CODE>/_tr/<module>.<ru|en>.json
+  {"title": "...", "questions": {<qhash(ident(q))>: {"q", "why", "options" | "text", "blanks": [[options]] | "steps"}}}
+  same order as in the original; a changed question loses its translation because its hash changes
 
 Formulas in q, options, answer and why are LaTeX between \\( \\) (inline) or \\[ \\] (display); see mathtext.py. In JSON every
 LaTeX backslash is written twice: "\\\\(\\\\theta \\\\le 1\\\\)". A plain $ is just a dollar sign.
@@ -42,7 +48,105 @@ HERE = VAULT = None          # set by configure(vault): HERE = <vault>/_bank
 def configure(vault):
     global HERE, VAULT
     VAULT, HERE = vault, os.path.join(vault, '_bank')
-KINDS = {'lecture', 'practice', 'exam', 'vocab', 'grammar', 'terms', 'review', 'other'}
+KINDS = {'lecture', 'practice', 'exam', 'vocab', 'grammar', 'terms', 'algo', 'review', 'other'}
+
+
+BLANK = re.compile(r'\[_(\d+)_\]')
+
+
+def ident(q):
+    """the text that identifies a question (the same as ident in the drill and main.js)"""
+    return q['q'] + ('\n' + q['text'] if q.get('type') == 'mask' else '\n' + '\n'.join(q['steps']) if q.get('type') == 'order' else '')
+
+
+def qhash(s):
+    h, b = 2166136261, s.encode('utf-16-le', 'surrogatepass')
+    for i in range(0, len(b), 2):
+        h = ((h ^ (b[i] | b[i + 1] << 8)) * 16777619) & 0xffffffff
+    out = ''
+    while h:
+        h, r = divmod(h, 36); out = '0123456789abcdefghijklmnopqrstuvwxyz'[r] + out
+    return out or '0'
+
+
+def texts(q):
+    """every text of a question or of its translation that may hold formulas"""
+    out = [q.get('q'), q.get('why'), *(q.get('options') or []), *(q.get('steps') or [])]
+    if not q.get('code'):
+        out.append(q.get('text'))
+        for b in q.get('blanks') or []:
+            out += b['options'] if isinstance(b, dict) else b
+    return [t for t in out if t]
+
+
+def answer_text(q):
+    if q.get('type') == 'mask':
+        return BLANK.sub(lambda m: q['blanks'][int(m.group(1)) - 1]['answer'], q['text'])
+    return '; '.join(q['steps']) if q.get('type') == 'order' else q.get('answer', '')
+
+
+def shape_error(q):
+    """why a mask or an order task cannot be used, or None"""
+    if q.get('type') == 'mask':
+        bl, text = q.get('blanks') or [], q.get('text') or ''
+        if not 1 <= len(bl) <= 8 or sorted(int(n) for n in BLANK.findall(text)) != list(range(1, len(bl) + 1)):
+            return 'the blanks of the text and of the list differ'
+        if not q.get('code') and any(BLANK.search(t) for t, _ in mathtext.spans(text)):
+            return 'a blank inside a formula'
+        for b in bl:
+            o = b.get('options') or []
+            if not 2 <= len(o) <= 6 or b.get('answer') not in o or len({norm(v) if not q.get('code') else v for v in o}) != len(o):
+                return 'a blank needs 2-6 different options with the answer among them'
+    elif q.get('type') == 'order':
+        st = q.get('steps') or []
+        if not 3 <= len(st) <= 8 or len({norm(v) for v in st}) != len(st):
+            return 'needs 3-8 different steps'
+    else:
+        return 'unknown type ' + repr(q.get('type'))
+    return None
+
+
+def translation_error(q, r):
+    """a translation must have the same shape and exactly the same formulas as its question"""
+    if not r.get('q') or bool(r.get('why')) != bool(q.get('why')):
+        return 'empty text'
+    pairs = [(q['q'], r['q']), (q.get('why', ''), r.get('why', ''))]
+    for k in ('options', 'steps'):
+        if q.get('type') == 'mask' or k not in q or (k == 'options' and q.get('type')):
+            continue
+        if len(r.get(k) or []) != len(q[k]):
+            return f'different number of {k}'
+        pairs += zip(q[k], r[k])
+        if len({norm(v) for v in r[k]}) != len(r[k]):
+            return f'two equal {k}'
+    if q.get('type') == 'mask':
+        rb = r.get('blanks') or []
+        if sorted(BLANK.findall(r.get('text') or '')) != sorted(BLANK.findall(q['text'])) or [len(b) for b in rb] != [len(b['options']) for b in q['blanks']]:
+            return 'different blanks'
+        if not q.get('code') and any(BLANK.search(t) for t, _ in mathtext.spans(r['text'])):
+            return 'a blank inside a formula'
+        pairs.append((q['text'], r['text']))
+        for a, b in zip(q['blanks'], rb):
+            if len(set(b)) != len(b):
+                return 'two equal options'
+            pairs += zip(a['options'], b)
+    if not q.get('code') or not q.get('type'):
+        for a, b in pairs:
+            if sorted(mathtext.spans(a)) != sorted(mathtext.spans(b)):
+                return 'formulas differ from the original'
+    bad = [e for t in texts({**r, 'code': q.get('code')}) for e in mathtext.lint(t)]
+    return bad[0] if bad else None
+
+
+def load_translations(path, problems):
+    """{lang: {'title', 'questions': {hash: translation}}} of a module"""
+    out, base = {}, os.path.splitext(os.path.basename(path))[0]
+    for p in glob.glob(glob.escape(os.path.join(os.path.dirname(path), '_tr', base)) + '.*.json'):
+        try:
+            out[p[:-5].rsplit('.', 1)[1]] = json.load(open(p, encoding='utf-8'))
+        except ValueError as e:
+            problems.append(f'{p}: not valid JSON ({e})')
+    return out
 
 
 def norm(s):
@@ -78,18 +182,24 @@ def load_module(path, problems):
     if m['kind'] not in KINDS:
         problems.append(f'{rel}: unknown kind {m["kind"]!r}')
     m.setdefault('title', os.path.splitext(os.path.basename(path))[0])
-    good, seen = [], set()
+    good, seen, tr = [], set(), load_translations(path, problems)
     for i, q in enumerate(m.get('questions', [])):
         where = f'{rel} q{i + 1}'
         opts = q.get('options') or []
-        if not q.get('q') or not q.get('answer'):
+        if q.get('type'):
+            bad = shape_error(q) if q.get('q') else 'missing q'
+            if bad:
+                problems.append(f'{where}: {bad}'); continue
+            q = {**q, 'answer': answer_text(q)}
+            opts = []
+        elif not q.get('q') or not q.get('answer'):
             problems.append(f'{where}: missing q or answer'); continue
-        if len(opts) < 2 or len(opts) > 8:
+        if not q.get('type') and not 2 <= len(opts) <= 8:
             problems.append(f'{where}: needs 2–8 options'); continue
-        bad = [b for s in [q['q'], q.get('why', ''), *opts] for b in mathtext.lint(s)]
+        bad = [b for s in texts(q) for b in mathtext.lint(s)]
         if bad:
             problems.append(f'{where}: {bad[0]}')
-        if q['answer'] not in opts:
+        if not q.get('type') and q['answer'] not in opts:
             problems.append(f'{where}: answer is not one of the options'); continue
         if len({norm(o) for o in opts}) != len(opts):
             problems.append(f'{where}: duplicate options'); continue
@@ -100,6 +210,15 @@ def load_module(path, problems):
         out = {'q': q['q'], 'options': opts, 'answer': q['answer'], 'why': q.get('why', '')}
         if q.get('star', m.get('source') == 'moodle'):
             out['star'] = True
+        if q.get('type'):
+            out.update({k: q[k] for k in ('type', 'code', 'text', 'blanks', 'steps') if q.get(k)})
+        for lang, t in tr.items():
+            r = (t.get('questions') or {}).get(qhash(ident(q)))
+            if r:
+                bad = translation_error(q, r)
+                if bad:
+                    problems.append(f'{where} ({lang}): {bad}'); continue
+                out.setdefault('tr', {})[lang] = r
         for k in ('keep', 'src', 'ref'):
             if q.get(k):
                 out[k] = q[k]
@@ -108,7 +227,8 @@ def load_module(path, problems):
         good.append(out)
     mid = os.path.splitext(rel)[0]
     return {'id': mid, 'title': m['title'], 'week': m.get('week'), 'kind': m['kind'],
-            'source': m.get('source', 'generated'), 'questions': good}
+            'source': m.get('source', 'generated'), 'questions': good,
+            **({'tr': {k: t['title'] for k, t in tr.items() if t.get('title')}} if any(t.get('title') for t in tr.values()) else {})}
 
 
 def collect(problems):
@@ -135,7 +255,7 @@ def collect(problems):
             mods = [m for m in mods if m and m['questions']]
             if not mods:
                 continue
-            order = list(meta.get('kind_order', ['review', 'exam', 'lecture', 'practice', 'grammar', 'vocab', 'terms', 'other']))
+            order = list(meta.get('kind_order', ['review', 'exam', 'lecture', 'practice', 'algo', 'grammar', 'vocab', 'terms', 'other']))
             mods.sort(key=lambda m: (order.index(m['kind']) if m['kind'] in order else 99,
                                      m['week'] if isinstance(m['week'], (int, float)) else 999, m['title']))
             subjects[code] = {'name': meta.get('name', code), 'format': meta.get('format', []), 'modules': mods}
@@ -151,7 +271,7 @@ def formulas(bank):
         for s in td['subjects'].values():
             for m in s['modules']:
                 for i, q in enumerate(m['questions']):
-                    for t in [q['q'], q['why'], *q['options']]:
+                    for t in texts(q) + [t for r in (q.get('tr') or {}).values() for t in texts({**r, 'code': q.get('code')})]:
                         for f in mathtext.spans(t):
                             out.setdefault(f, f'{m["id"]} q{i + 1}')
     return out

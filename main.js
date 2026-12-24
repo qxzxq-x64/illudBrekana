@@ -38,7 +38,7 @@ const DEFAULTS = {
     { id: 'gemini-3.6-flash', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: true },
     { id: 'gemini-4-hydrogen', role: 'quality', rpm: 5, tpm: 250000, rpd: 20, enabled: false },
   ],
-  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', format: 'bulk', topics: 'bulk' },
+  roles: { read: 'quality', questions: 'quality', answer: 'quality', review: 'quality', check: 'quality', translate: 'bulk', format: 'bulk', topics: 'bulk' },
   autoIndex: true,              // keep the local search index (bge-m3 embeddings) up to date
   embedPython: '',              // Python with torch + sentence-transformers (default ~/.study-pipeline/venv)
   autoFit: true,                // fit heights + re-layout whenever Gemini notes rebuild a course
@@ -47,6 +47,7 @@ const DEFAULTS = {
   questionsPerWeek: 25,
   autoRead: true,               // queue Gemini reading for every synced file
   autoQuestions: true,          // queue questions for every fully read week
+  autoTranslate: true,          // translate new drill questions (ru <-> en); a subject opts out with "translate": false in _subject.json
   autoTopics: true,             // queue week names for weeks without a topic
   paused: false,
   usage: {},                    // model -> { day, count, cooldownUntil, exhaustedDay, disabledDay }
@@ -76,6 +77,28 @@ function trimester(category) { const m = String(category || '').match(/(\d+)/); 
 function fill(tpl, vars) { return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] != null ? String(vars[k]) : ''); }
 // fingerprint of a question text, the same as qhash in engine/drill-template.html
 function qhash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); }
+// the text that identifies a question, the same as ident in the drill and in bank.py
+const ident = q => q.q + (q.type === 'mask' ? '\n' + q.text : q.type === 'order' ? '\n' + q.steps.join('\n') : '');
+const langOf = q => /[А-Яа-яЁё]{3}/.test(q.q) ? 'ru' : 'en';
+const withTypes = d => [...(d.questions || []), ...(d.masks || []).map(x => ({ ...x, type: 'mask' })), ...(d.orders || []).map(x => ({ ...x, type: 'order' }))];
+const typedCount = n => `${Math.max(1, Math.round(n / 5))}-${Math.max(2, Math.round(n / 3))}`;
+// a question as plain text for Gemini, and the letters of the right answer; steps are listed in an order that depends only on their text
+function asTask(q) {
+  const L = 'ABCDEFGH', list = o => o.map((x, k) => `${L[k]}) ${x}`).join('\n');
+  if (q.type === 'mask') return { text: `${q.q}\n${q.text}\n` + q.blanks.map((b, i) => `Blank ${i + 1}:\n${list(b.options)}`).join('\n'), key: q.blanks.map(b => L[b.options.indexOf(b.answer)]).join('') };
+  if (q.type === 'order') {
+    const s = q.steps.map((x, i) => [qhash(x), i]).sort((a, b) => a[0] < b[0] ? -1 : 1).map(x => x[1]);
+    return { text: `${q.q}\nSteps to put in order:\n${list(s.map(i => q.steps[i]))}`, key: q.steps.map((_, i) => L[s.indexOf(i)]).join('') };
+  }
+  return { text: `${q.q}\n${list(q.options)}`, key: L[q.options.indexOf(q.answer)] };
+}
+// what the student chose: an option index, or "1.0.2" for blanks and steps
+function chosenText(q, k) {
+  const n = String(k).split('.').map(Number);
+  if (q.type === 'mask') return q.blanks.map((b, i) => `[_${i + 1}_] = ${b.options[n[i]] || '?'}`).join('; ');
+  if (q.type === 'order') return n.map(i => q.steps[i]).filter(Boolean).join(' -> ');
+  return q.options[n[0]];
+}
 function parseJson(text) {
   let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
   const a = t.indexOf('{'), b = t.lastIndexOf('}'), cut = a >= 0 && b > a ? t.slice(a, b + 1) : t;
@@ -283,7 +306,7 @@ class Gemini {
   tick() {
     if (this.dirty) { this.dirty = false; this.save(); }
     if (this.s.paused || !this.s.geminiKey) return;
-    if (this.running >= this.s.maxParallel) return;
+    if (this.offlineUntil > Date.now() || this.running >= this.s.maxParallel) return;
     const now = Date.now();
     const pending = this.jobs.filter(j => j.status === 'pending' && !(j.notBefore > now))
       .sort((a, b) => a.priority - b.priority || a.created - b.created);
@@ -342,7 +365,7 @@ class Gemini {
     }
     if (st === 0 && /net::ERR_/.test(msg)) {          // no connection to Google at all: keep the job, try again later
       u.count = Math.max(0, u.count - (job.units || 1));
-      job.status = 'pending'; job.notBefore = Date.now() + 5 * 60000;
+      job.status = 'pending'; this.offlineUntil = Date.now() + 5 * 60000;
       if (!(this.netNotice > Date.now() - 30 * 60000)) {
         this.netNotice = Date.now();
         this.p.log(`Gemini: no connection (${msg.slice(0, 120)}); the queue tries again every 5 minutes.`);
@@ -488,13 +511,14 @@ class Tasks {
       const text = (await this.sourcedText(JSON.parse(await a.read(P.week)), P.course)).slice(0, 120000);
       if (text.includes('⏳ Gemini has not read')) return { defer: 30 * 60000 };   // wait until the week is read
       return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500,
-        parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lecture' : 'practice', week: path.basename(P.week, '.json'), count: P.count, text }) }] };
+        parts: [{ text: fill(pr.instruction, { course: P.course, kind: P.kind === 'L' ? 'lecture' : 'practice', week: path.basename(P.week, '.json'), count: P.count, typed: typedCount(P.count), text }) }] };
     }
     if (job.type === 'review') return this.buildReview(P);
+    if (job.type === 'translate') return this.buildTranslate(P);
     if (job.type === 'check') {
       const pr = this.prompt('check'), set = await this.readJson(P.file, null);
       if (!set) return { skip: 'question set gone' };
-      const text = set.questions.map((q, i) => `${i + 1}. ${q.q}\n` + q.options.map((o, k) => `${'ABCDEFGH'[k]}) ${o}`).join('\n')).join('\n\n');
+      const text = set.questions.map((q, i) => `${i + 1}. ${asTask(q).text}`).join('\n\n');
       return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500, parts: [{ text: fill(pr.instruction, { course: P.course, questions: text }) }] };
     }
     if (job.type === 'format') {
@@ -518,14 +542,14 @@ class Tasks {
   async buildReview(P) {
     const pr = this.prompt('review'), mods = await this.bankModules(P), wrong = [];
     for (const x of P.missed || []) {
-      const find = m => (m.questions || []).find(q => qhash(q.q) === x.hash);
+      const find = m => (m.questions || []).find(q => qhash(ident(q)) === x.hash);
       const m = mods.find(m => m.name === x.mod && find(m)) || mods.find(find);
-      if (m) wrong.push({ q: find(m), chosen: find(m).options[x.chosen] });
+      if (m) { const q = find(m); wrong.push({ q, chosen: x.chosen === '' ? '' : chosenText(q, x.chosen), right: q.type ? (q.type === 'mask' ? chosenText(q, q.blanks.map(b => b.options.indexOf(b.answer)).join('.')) : q.steps.join(' -> ')) : q.answer }); }
     }
     if (P.mode === 'missed' && !wrong.length) return { skip: 'these questions are no longer in the bank' };
     // course fragments: the source of every mistake, then the closest ones for each mistake / the topic
     await this.p.index.load();
-    const got = new Map(), add = c => got.set(c.id, c), queries = P.mode === 'missed' ? wrong.map(w => `${w.q.q} ${w.q.answer}`) : [P.topic];
+    const got = new Map(), add = c => got.set(c.id, c), queries = P.mode === 'missed' ? wrong.map(w => `${w.q.q} ${w.q.text || ''} ${w.right}`) : [P.topic];
     for (const w of wrong) { const r = w.q.ref; if (r && r.page) this.p.index.chunks.filter(c => c.file === r.file && +c.page === r.page).slice(0, 2).forEach(add); }
     for (const q of queries) for (const r of (await this.p.index.search(q, { k: P.mode === 'missed' ? 4 : 16, code: P.code })).results) add(r.c);
     let text = '';
@@ -536,16 +560,19 @@ class Tasks {
     if (!text && !P.beyond) return { skip: 'no course material found for this topic' };
     // questions on the same subject that exist already
     const words = s => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []), want = words(queries.join(' '));
-    const old = mods.flatMap(m => m.questions || []).map(q => ({ q: q.q, n: [...words(q.q + ' ' + q.answer)].filter(w => want.has(w)).length }))
+    const old = mods.flatMap(m => m.questions || []).map(q => ({ q: q.q, n: [...words(ident(q) + ' ' + (q.answer || ''))].filter(w => want.has(w)).length }))
       .filter(x => x.n).sort((x, y) => y.n - x.n).slice(0, 40).map(x => '- ' + x.q.replace(/\s+/g, ' ')).join('\n');
-    const mistakes = wrong.map((w, i) => `${i + 1}. ${w.q.q}\nOptions: ${w.q.options.join(' | ')}\nChosen by the student: ${w.chosen || 'unknown, but wrong'}\nCorrect: ${w.q.answer}\nWhy: ${w.q.why || ''}`).join('\n\n');
-    const kind = P.beyond ? 'beyond' : 'lecture', vars = { course: P.course, count: P.count, topic: P.topic, mistakes };
+    const mistakes = wrong.map((w, i) => `${i + 1}. ${asTask(w.q).text}\nChosen by the student: ${w.chosen || 'unknown, but wrong'}\nCorrect: ${w.right}\nWhy: ${w.q.why || ''}`).join('\n\n');
+    const kind = P.beyond ? 'beyond' : 'lecture', vars = { course: P.course, count: P.count, typed: typedCount(P.count), topic: P.topic, mistakes };
     const msg = fill(pr['instruction_' + kind], { ...vars, task: fill(pr['task_' + P.mode], vars), scope: pr['scope_' + kind], existing: old || '(none)', text: text || '(none)' });
     return { system: pr.system, schema: P.beyond ? pr.schema_beyond : pr.schema, est: Math.ceil(msg.length / 3) + 1500, parts: [{ text: msg }] };
   }
   async finishReview(job, data) {
-    const P = job.payload, res = await this.vet(P.id, data.questions);
+    const P = job.payload, res = await this.vet(P.id, withTypes(data));
     if (res.questions.length < Math.min(5, P.count / 3)) throw new Error(`only ${res.questions.length} valid questions${res.rejected.length ? ' (' + res.rejected[0] + ')' : ''}`);
+    // the self-check must not learn that the right option usually comes first: order the options by their text
+    const mix = o => o.sort((x, y) => qhash(x) < qhash(y) ? -1 : 1);
+    for (const q of res.questions) { if (q.type === 'mask') q.blanks.forEach(b => mix(b.options)); else if (!q.type) mix(q.options); }
     const file = `${AI}/review/${P.id}.json`;
     await this.writeJson(file, { title: String(data.title || P.topic || '').trim(), model: job.model, questions: res.questions });
     this.p.gemini.add('check', `check:${P.id}`, { ...P, file, missed: undefined }, 1);
@@ -554,9 +581,10 @@ class Tasks {
   async finishCheck(job, data) {
     const P = job.payload, a = this.p.app.vault.adapter, set = await this.readJson(P.file, null);
     if (!set) throw new Error('question set gone');
-    const by = new Map((data.answers || []).map(x => [+x.n, String(x.choice || '').trim().toUpperCase()[0]]));
+    const by = new Map((data.answers || []).map(x => [+x.n, String(x.choice || '').trim().toUpperCase()]));
     if (by.size < set.questions.length * 0.8) throw new Error(`self-check answered ${by.size} of ${set.questions.length} questions`);
-    const qs = set.questions.filter((q, i) => q.options['ABCDEFGH'.indexOf(by.get(i + 1))] === q.answer);
+    const agree = (q, c = '') => q.type ? c.replace(/[^A-Z]/g, '') === asTask(q).key : c[0] === asTask(q).key;
+    const qs = set.questions.filter((q, i) => agree(q, by.get(i + 1)));
     this.p.log(`self-check: ${qs.length} of ${set.questions.length} questions kept`);
     if (!qs.length) { await a.remove(P.file); new Notice('Gemini: ни один новый вопрос не прошёл самопроверку. Попробуй запросить ещё раз.', 10000); return; }
     if (P.beyond) for (const q of qs) { q.noref = true; q.src = 'вне лекций, общие знания Gemini'; }
@@ -565,8 +593,34 @@ class Tasks {
       week: null, kind: 'review', source: 'generated', model: set.model, checked: job.model, topic: P.topic || undefined, questions: qs });
     await a.remove(P.file);
     await this.p.engine('drill');
+    if (this.p.settings.autoTranslate) await this.p.queueTranslations();
     if (!P.beyond) this.p.later('link', () => this.p.index.linkQuestions(), 20000);
     new Notice(`Дрилл: ${qs.length} новых вопросов по ${P.code} готовы. Обнови страницу дрилла.`, 15000);
+  }
+  // ---- translations: _bank/<T>/<CODE>/_tr/<module>.<lang>.json, keyed by the fingerprint of the question
+  async untranslated(P) {
+    const m = await this.readJson(P.file, {}), done = (await this.readJson(P.out, {})).questions || {}, want = P.only && new Set(P.only);
+    return { m, qs: (m.questions || []).map(q => ({ q, hash: qhash(ident(q)) })).filter(x => langOf(x.q) !== P.lang && !done[x.hash] && (!want || want.has(x.hash))) };
+  }
+  async buildTranslate(P) {
+    const pr = this.prompt('translate'), { m, qs } = await this.untranslated(P);
+    if (!qs.length) return { skip: 'already translated' };
+    const items = qs.map(({ q }, i) => ({ n: i + 1, q: q.q, why: q.why || '', ...(q.type === 'mask' ? { code: !!q.code, text: q.text, blanks: q.blanks.map(b => b.options) } : q.type === 'order' ? { steps: q.steps } : { options: q.options }) }));
+    const text = JSON.stringify(items, null, 1);
+    return { system: pr.system, schema: pr.schema, est: Math.ceil(text.length / 3) + 1500,
+      parts: [{ text: fill(pr.instruction, { course: P.course, language: P.lang === 'ru' ? 'Russian' : 'English', title: m.title, items: text }) }] };
+  }
+  async finishTranslate(job, data) {
+    const P = job.payload, a = this.p.app.vault.adapter, { qs } = await this.untranslated(P), by = new Map((data.items || []).map(x => [+x.n, x]));
+    const tmp = `${AI}/tr-${job.id}.json`;
+    await this.writeJson(tmp, { items: qs.map((x, i) => ({ hash: x.hash, original: x.q, tr: by.get(i + 1) })) });
+    let res;
+    try { await this.p.engine('vet', ['--tr', '--file', tmp]); res = await this.readJson(tmp, {}); } finally { if (await a.exists(tmp)) await a.remove(tmp); }
+    const n = Object.keys(res.good || {}).length;
+    if (!n) throw new Error('no usable translation' + (res.rejected && res.rejected.length ? ' (' + res.rejected[0] + ')' : ''));
+    const old = await this.readJson(P.out, {});                    // read again: another part of this module may have finished meanwhile
+    await this.writeJson(P.out, { title: String(data.title || old.title || '').trim(), model: job.model, questions: { ...(old.questions || {}), ...res.good } });
+    this.p.later('drill', () => this.p.engine('drill'));
   }
   // LaTeX is repaired and rendered, quotes are looked up in the files (engine/studyengine/vet.py); what fails is dropped
   async vet(id, questions) {
@@ -586,7 +640,7 @@ class Tasks {
       await this.writeJson(`${AI}/results/${P.chunk}.json`, notes);
       await this.assemble(P.file);
     } else if (job.type === 'questions') {
-      const res = await this.vet(P.short, data.questions), qs = res.questions;
+      const res = await this.vet(P.short, withTypes(data)), qs = res.questions;
       if (qs.length < Math.min(5, P.count / 3)) throw new Error(`only ${qs.length} valid questions${res.rejected.length ? ' (' + res.rejected[0] + ')' : ''}`);
       const dir = `_bank/${P.tri}/${P.code}`;
       if (!(await a.exists(dir + '/_subject.json'))) await this.writeJson(dir + '/_subject.json', { name: P.course, format: [] });
@@ -594,8 +648,11 @@ class Tasks {
         week: P.weekNum, kind: P.kind === 'L' ? 'lecture' : 'practice', source: 'generated', model: job.model, from: [P.week], questions: qs });
       this.p.later('drill', () => this.p.engine('drill'));
       this.p.later('link', () => this.p.index.linkQuestions(), 20000);
+      if (this.p.settings.autoTranslate) this.p.later('translate', () => this.p.queueTranslations(), 25000);
     } else if (job.type === 'review') {
       await this.finishReview(job, data);
+    } else if (job.type === 'translate') {
+      await this.finishTranslate(job, data);
     } else if (job.type === 'check') {
       await this.finishCheck(job, data);
     } else if (job.type === 'format') {
@@ -681,6 +738,7 @@ module.exports = class StudyPipeline extends Plugin {
     cmd('run-all', 'Sync selected courses and run everything', () => this.runAll());
     cmd('fit-heights', 'Fit canvas note heights in Obsidian and re-layout', () => this.task('Fit heights', () => this.fitHeights()));
     cmd('build-drill', 'Build drill from question bank', () => this.task('Drill', () => this.engine('drill')));
+    cmd('translate-drill', 'Gemini: translate drill questions (ru/en)', () => this.queueTranslations().then(n => new Notice(n ? `Queued ${n} translation requests` : 'Everything is translated')));
     cmd('queue-questions', 'Gemini: queue questions for every read week', () => this.task('Queue questions', () => this.queueQuestions(true)));
     this.addCommand({ id: 'format-note', name: 'Gemini: format current note', checkCallback: c => {
       const f = this.app.workspace.getActiveFile(); if (!f || f.extension !== 'md') return false;
@@ -887,12 +945,29 @@ module.exports = class StudyPipeline extends Plugin {
       if (lines.length) this.gemini.add('topics', `topics:${folder}:${kind}:${lines.map(l => l.split(':')[0]).join(',')}`, { folder, kind, code: s.code, course: s.name, text: lines.join('\n') }, 4);
     }
   }
+  // translate what the other language of the drill still misses, 15 questions per request
+  async queueTranslations() {
+    const a = this.app.vault.adapter; let n = 0;
+    if (!(await a.exists('_bank'))) return 0;
+    for (const t of (await a.list('_bank')).folders) for (const s of (await a.list(t)).folders) {
+      const subj = await this.tasks.readJson(`${s}/_subject.json`, {});
+      if (subj.translate === false) continue;
+      for (const f of (await a.list(s)).files.filter(f => f.endsWith('.json') && !f.endsWith('_subject.json'))) for (const lang of ['ru', 'en']) {
+        const P = { file: f, lang, out: `${s}/_tr/${path.posix.basename(f, '.json')}.${lang}.json`, course: subj.name || path.posix.basename(s) };
+        const waiting = new Set(this.gemini.jobs.filter(j => j.type === 'translate' && j.status !== 'done' && j.payload.out === P.out).flatMap(j => j.payload.only));
+        const todo = (await this.tasks.untranslated(P)).qs.map(x => x.hash).filter(h => !waiting.has(h));
+        for (let i = 0; i < todo.length; i += 15) { this.gemini.add('translate', `translate:${f}:${lang}:${todo[i]}:${Date.now()}`, { ...P, only: todo.slice(i, i + 15) }, 7); n++; }
+      }
+    }
+    this.log(`queued ${n} translation jobs`);
+    return n;
+  }
   // new questions by mistakes ("module~hash~chosen option", comma separated) or by topic; anyone can open such a link, so check everything
   async queueReview(p) {
     const tri = String(p.tri || ''), code = String(p.code || ''), mode = p.mode === 'missed' ? 'missed' : 'topic', beyond = p.beyond === '1';
     if (!/^T\d$/.test(tri) || !/^[A-Za-z0-9]+$/.test(code) || !(await this.app.vault.adapter.exists(`_bank/${tri}/${code}`))) throw new Error('неизвестный предмет');
     const topic = String(p.topic || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-    const missed = String(p.missed || '').split(',').map(x => x.split('~')).filter(x => x.length === 3).slice(0, 12).map(([mod, hash, k]) => ({ mod, hash, chosen: k === '' ? -1 : +k }));
+    const missed = String(p.missed || '').split(',').map(x => x.split('~')).filter(x => x.length === 3).slice(0, 12).map(([mod, hash, k]) => ({ mod, hash, chosen: /^\d+(\.\d+)*$/.test(k) ? k : '' }));
     if (mode === 'missed' ? !missed.length : topic.length < 3) throw new Error(mode === 'missed' ? 'нет ошибок' : 'не указана тема');
     if (this.gemini.jobs.filter(j => /^(review|check)$/.test(j.type) && /pending|running/.test(j.status)).length >= 3) throw new Error('уже ждут три запроса');
     const at = Date.now(), id = at.toString(36), subj = await this.tasks.readJson(`_bank/${tri}/${code}/_subject.json`, {});
@@ -1055,7 +1130,7 @@ class SettingsTab extends PluginSettingTab {
       const del = grid.createEl('button', { cls: 'clickable-icon', text: '✕' }); del.title = 'Remove'; del.onclick = () => { s.models.splice(i, 1); save(); this.display(); };
     });
     new Setting(c).addButton(b => b.setButtonText('Add model').onClick(() => { s.models.push({ id: 'gemini-flash-lite-latest', role: 'bulk', rpm: 10, tpm: 250000, rpd: 100, enabled: false }); save(); this.display(); }));
-    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', answer: 'Answers in search' };
+    const roleName = { read: 'Reading lectures', format: 'Formatting notes', topics: 'Week names', questions: 'Test questions', review: 'Questions by mistakes / topic', check: 'Self-check of those questions', translate: 'Translation of drill questions', answer: 'Answers in search' };
     for (const k of Object.keys(roleName).filter(k => k in DEFAULTS.roles).concat(Object.keys(DEFAULTS.roles).filter(k => !(k in roleName))))
       new Setting(c).setName(roleName[k] || k).setDesc('Which models are tried first.').addDropdown(d => d.addOptions({ quality: 'Flash first (better)', bulk: 'Flash-Lite first (more per day)' }).setValue(s.roles[k]).onChange(v => { s.roles[k] = v; save(); }));
     new Setting(c).setName('Parallel requests').addSlider(x => x.setLimits(1, 8, 1).setValue(s.maxParallel).setDynamicTooltip().onChange(v => { s.maxParallel = v; save(); }));
@@ -1068,6 +1143,7 @@ class SettingsTab extends PluginSettingTab {
     toggle('autoFit', 'Fit note heights after a course is rebuilt', 'Obsidian measures every note as it really renders, hidden.');
     toggle('autoTopics', 'Name weeks without a topic');
     toggle('autoQuestions', 'Questions for every fully read week');
+    toggle('autoTranslate', 'Translate new drill questions', 'Russian ↔ English; the drill has a language switch.');
     toggle('autoIndex', 'Keep the search index up to date');
 
     // ---------- single steps, in pipeline order
@@ -1084,6 +1160,7 @@ class SettingsTab extends PluginSettingTab {
     step('Split weeks', 'Per-week canvases in Weeks/.', 'Run', () => p.split());
     c.createEl('div', { cls: 'sp-sub', text: 'Questions & drill' });
     step('Queue questions', 'Gemini writes test questions for every lecture that has none.', 'Queue', () => p.queueQuestions(true));
+    step('Translate questions', 'Gemini translates every drill question that has no Russian or English version yet.', 'Queue', () => p.queueTranslations());
     step('Build drill', 'Rebuild the offline drill HTML from the question bank.', 'Run', () => p.engine('drill'));
     c.createEl('div', { cls: 'sp-sub', text: 'Search' });
     step('Update search index', 'Cut materials into fragments and embed new ones locally with bge-m3.', 'Run', () => p.index.update());

@@ -82,9 +82,22 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outlin
 .topic small{display:block;font-size:11.5px;color:var(--muted)}
 .topic.sel{border-color:var(--accent);background:var(--accent-soft)}
 .star{color:#c08a00}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.mask{padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--bg);line-height:2.1;white-space:pre-line;overflow-wrap:anywhere}
+.mask.code{font:14px/2 var(--f-mono);white-space:pre-wrap}
+.fill{font:inherit;font-weight:600;display:inline-block;line-height:1.5;padding:1px 9px;margin:0 2px;border:1.5px dashed var(--muted);border-radius:6px;background:var(--paper);color:var(--ink);white-space:normal}
+button.fill{cursor:pointer}
+.fill.at{border:1.5px solid var(--accent);background:var(--accent-soft)}
+.fill.ok{border:1.5px solid var(--good);background:var(--good-soft)}
+.fill.no{border:1.5px solid var(--bad);background:var(--bad-soft);text-decoration:line-through}
+.hint2{font-size:14px;color:var(--muted);margin:12px 0 8px}
+.opt.sel{border-color:var(--accent);background:var(--accent-soft)}
+.num{display:inline-block;min-width:1.6em;text-align:center;border-radius:99px;background:var(--accent);color:var(--paper);margin-right:4px}
+.steps{margin:4px 0 8px;padding-left:1.5em}
+.rv .y2{color:var(--bad)} .rv .mask,.word .mask{margin:6px 0;padding:8px 12px}
 .gen{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
 .gen input[type=search]{margin:0;flex:1 1 260px;width:auto}
-.gen .btn:disabled{opacity:.5}
+.btn:disabled{opacity:.45}
 .genmsg{font-size:14px;color:var(--muted);margin:10px 0 0}
 input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);margin:10px 0 6px}
 .words .word{padding:10px 0;border-top:1px solid var(--line);font-size:15px}
@@ -108,7 +121,7 @@ input[type=search]{width:100%;font:inherit;padding:10px 12px;border:1.5px solid 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>__GLYPHS__</defs></svg>
 <div class="wrap">
   <header>
-    <div class="eyebrow" id="eyebrow"></div>
+    <div class="top"><div class="eyebrow" id="eyebrow"></div><div class="lens" id="langs"></div></div>
     <h1 id="h1"></h1>
     <p class="sub" id="sub"></p>
     <select class="tri" id="tri" aria-label="Trimester"></select>
@@ -139,16 +152,59 @@ const fmt=s=>{s=String(s??'');let out='',at=0;
     }
     out+=esc(text)+(f?`<span class="m${d?' d':f[2]?' w':''}" role="img" aria-label="${esc(pre+f[1]+post)}">${h}</span>`:h);}
   return out+esc(s.slice(at))};
-// what search sees: the readable form (θ, W₁), the same without sub/superscripts (W1) and the LaTeX itself
-const plain=s=>String(s??'').replace(TEX,(_,a,b)=>(MATH[(a==null?'D':'I')+(a??b)]||[0,a??b])[1]);
-const hay=q=>q.hay??=(t=>{const p=plain(t);return (p+' '+p.normalize('NFKC')+(p===t?'':' '+t)).toLowerCase()})(q.q+' '+q.answer+' '+(q.why||''));
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
+/* ---- languages: the interface, and questions that have a translation (q.tr = {ru|en: {...}}) */
+const U={
+ ru:{lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',algo:'Маски и порядок шагов',review:'По ошибкам и темам (Gemini)',other:'Другое',
+  sub:(n,m)=>`Вопросов: ${n}, модулей: ${m}. Ошибки сохраняются в этом браузере.`,week:n=>'Неделя '+n,format:'Формат экзамена',perRun:'Вопросов за прогон:',all:'Все',
+  mix:'Смешанный прогон',mixS:n=>`Случайные вопросы из всех модулей предмета: ${n}`,moodle:'Из Moodle',moodleS:n=>`Вопросы из реальных тестов и квизов: ${n}`,moodle0:'Пока нет вопросов из Moodle',
+  missed:'Мои ошибки',missedS:n=>`К исправлению: ${n}. Верный ответ убирает вопрос.`,missed0:'Пока пусто. Сюда попадают неверные ответы.',
+  algoS:n=>`Заполнить пропуски и расставить шаги: ${n}`,algo0:'Пока нет таких задач',
+  picked:'Выбранные модули',pickedS:n=>`Модулей: ${n} · Shift+клик по модулю, чтобы добавить`,picked0:'Shift+клик по модулям ниже, чтобы собрать свой набор',
+  gloss:'Шпаргалка',glossS:'Все ответы с объяснениями, с поиском',
+  genH:'Новые вопросы от Gemini',genIn:'По лекциям',genOut:'Вне лекций',genMiss:'По моим ошибкам',genThese:'Новые вопросы по этим ошибкам',genTopic:'По теме',genPh:'Тема, например: перенос атак',
+  genNote:'Нужен открытый Obsidian. Вопросы вне лекций не привязаны к материалам курса.',gen12:'Берутся последние 12 ошибок. ',genSent:'Запрос передан в Obsidian. Когда он сообщит, что вопросы готовы, обнови эту страницу.',
+  star:'Вопрос из Moodle',keys:n=>`Клавиши: A–${n}, затем Enter`,quit:'Закончить',next:'Дальше',result:'Результат',check:'Проверить',right:'Верно.',answer:'Ответ:',
+  maskHint:'Выбери пропуск, затем вариант для него.',orderHint:'Нажимай шаги в правильном порядке. Повторное нажатие снимает шаг.',partial:(a,b)=>`Верно мест: ${a} из ${b}.`,order:'Правильный порядок:',
+  src:'Источник: ',mat:'Материал: ',page:'стр.',cell:'ячейка',line:'строка',open:'Открыть это место в источнике',orig:'Показать оригинал',trans:'Показать перевод',
+  pct:n=>n+'% верно',none:'Нет ответов',again:'Повторить ошибки',home:'К режимам',back:'← Назад',search:'Поиск по вопросу, ответу или объяснению',more:n=>`…ещё ${n}, уточните поиск`,nothing:'Ничего не найдено.'},
+ en:{lecture:'Lectures',practice:'Practice',exam:'Exam / tests',vocab:'Vocabulary',grammar:'Grammar',terms:'Terms',algo:'Blanks and step order',review:'By mistakes and topics (Gemini)',other:'Other',
+  sub:(n,m)=>`${n} questions in ${m} modules. Mistakes are saved in this browser.`,week:n=>'Week '+n,format:'Exam format',perRun:'Questions per run:',all:'All',
+  mix:'Mixed run',mixS:n=>`${n} random questions from every module of the subject`,moodle:'From Moodle',moodleS:n=>`${n} questions from real tests and quizzes`,moodle0:'No Moodle questions yet',
+  missed:'My mistakes',missedS:n=>`${n} to fix. A correct answer removes the question.`,missed0:'Empty so far. Wrong answers are collected here.',
+  algoS:n=>`Fill in the blanks and order the steps: ${n}`,algo0:'No such tasks yet',
+  picked:'Selected modules',pickedS:n=>`${n} selected · Shift+click a module to add it`,picked0:'Shift+click modules below to build your own set',
+  gloss:'Cheat sheet',glossS:'Every answer with its explanation, searchable',
+  genH:'New questions from Gemini',genIn:'From the lectures',genOut:'Beyond the lectures',genMiss:'By my mistakes',genThese:'New questions on these mistakes',genTopic:'By topic',genPh:'Topic, for example: transfer attacks',
+  genNote:'Obsidian must be open. Questions beyond the lectures have no source in the course.',gen12:'The last 12 mistakes are used. ',genSent:'Sent to Obsidian. When it reports that the questions are ready, reload this page.',
+  star:'Question from Moodle',keys:n=>`Keys: A–${n}, then Enter`,quit:'Finish',next:'Next',result:'Result',check:'Check',right:'Correct.',answer:'Answer:',
+  maskHint:'Choose a blank, then an option for it.',orderHint:'Click the steps in the correct order. Click a step again to take it back.',partial:(a,b)=>`${a} of ${b} places are right.`,order:'Correct order:',
+  src:'Source: ',mat:'Material: ',page:'p.',cell:'cell',line:'line',open:'Open this place in the source',orig:'Show the original',trans:'Show the translation',
+  pct:n=>n+'% correct',none:'No answers',again:'Repeat the mistakes',home:'Back to modes',back:'← Back',search:'Search questions, answers and explanations',more:n=>`…${n} more, narrow the search`,nothing:'Nothing found.'}};
+let LANG=ls.get('drill-lang','ru'), ORIG=ls.get('drill-orig',false), view=()=>home(); if(!U[LANG]) LANG='ru';
+const t=(k,...a)=>{const v=U[LANG][k];return typeof v==='function'?v(...a):v??k};
+
+// three kinds of questions: choice (options, answer), type "mask" (text with [_1_], blanks), type "order" (steps in the right order)
+const has=q=>!!(q.tr&&q.tr[LANG]);
+const T_=q=>!ORIG&&has(q)?q.tr[LANG]:null;            // the translation in use, or null
+const qText=q=>T_(q)?.q??q.q, why=q=>T_(q)?.why??q.why??'', opt=(q,i)=>T_(q)?.options?.[i]??q.options[i];
+const step=(q,i)=>T_(q)?.steps?.[i]??q.steps[i], bopt=(q,b,i)=>T_(q)?.blanks?.[b]?.[i]??q.blanks[b].options[i];
+const ai=q=>q.options.indexOf(q.answer), bi=(q,b)=>q.blanks[b].options.indexOf(q.blanks[b].answer);
+const modTitle=m=>!ORIG&&m.tr&&m.tr[LANG]||m.title;
+// the text of a mask with every blank replaced by put(b)
+const maskHtml=(q,put)=>{const s=T_(q)?.text??q.text;
+  const h=s.split(/(\[_\d+_\])/).map(p=>{const m=/^\[_(\d+)_\]$/.exec(p);return m?put(+m[1]-1):q.code?esc(p):fmt(p)}).join('');
+  return `<div class="mask${q.code?' code':''}">${h}</div>`};
+const val=(q,s)=>q.code?`<code>${esc(s)}</code>`:fmt(s);
+const ol=(q,ix)=>`<ol class="steps">${ix.map(i=>`<li>${fmt(step(q,i))}</li>`).join('')}</ol>`;
+const answerHtml=q=>q.type==='mask'?maskHtml(q,b=>`<b class="fill ok">${val(q,bopt(q,b,bi(q,b)))}</b>`):q.type==='order'?ol(q,q.steps.map((_,i)=>i)):fmt(opt(q,ai(q)));
+const pickedHtml=(q,p)=>q.type==='mask'?maskHtml(q,b=>`<b class="fill ${p[b]===bi(q,b)?'ok':'no'}">${val(q,bopt(q,b,p[b]))}</b>`):q.type==='order'?ol(q,p):fmt(opt(q,p));
+
 const L='ABCDEFGH';
-const KIND={review:'По ошибкам и темам (Gemini)',lecture:'Лекции',practice:'Практика',exam:'Экзамен / тесты',vocab:'Vocabulary',grammar:'Grammar',terms:'Термины',other:'Другое'};
 const app=document.getElementById('app');
 
 // flatten: every question gets a stable id = module id + index
-for(const t of Object.values(BANK.trimesters)) for(const s of Object.values(t.subjects)) for(const m of s.modules)
+for(const x of Object.values(BANK.trimesters)) for(const s of Object.values(x.subjects)) for(const m of s.modules)
   m.questions.forEach((q,i)=>{q.id=m.id+'#'+i;q.mod=m;});
 
 const tris=Object.keys(BANK.trimesters);
@@ -158,66 +214,71 @@ const T=()=>BANK.trimesters[tri], S=()=>T().subjects[subj];
 const all=()=>S().modules.flatMap(m=>m.questions);
 const MK=()=>'drill-missed:'+tri+':'+subj;
 const missed=()=>new Set(ls.get(MK(),[]));
-// which wrong option was chosen last: {question id: index in q.options}; new questions are written against that misunderstanding
+// what was chosen last: {question id: option index, or "1.0.2" for blanks and steps}; new questions are written against that misunderstanding
 const WK=()=>'drill-wrong:'+tri+':'+subj;
-// short fingerprint of a question text; the plugin computes the same one (qhash in main.js)
+// short fingerprint of a question; the plugin (main.js) and bank.py compute the same one
+const ident=q=>q.q+(q.type==='mask'?'\n'+q.text:q.type==='order'?'\n'+q.steps.join('\n'):'');
 const qhash=s=>{let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return (h>>>0).toString(36)};
 // ---- new questions: a link to the Obsidian plugin, which asks Gemini and rebuilds this file
 let BEYOND=ls.get('drill-beyond',false), topicText='';
 function askNew(mode,qs){
   const w=ls.get(WK(),{}), p={vault:BANK.vault,tri,code:subj,mode,beyond:BEYOND?1:0,count:LEN===10?10:20};
-  if(mode==='missed') p.missed=qs.slice(-12).map(q=>[q.mod.id.split('/').pop(),qhash(q.q),w[q.id]??''].join('~')).join(',');
+  if(mode==='missed') p.missed=qs.slice(-12).map(q=>[q.mod.id.split('/').pop(),qhash(ident(q)),w[q.id]??''].join('~')).join(',');
   else p.topic=topicText.trim().slice(0,200);
   location.href='obsidian://study-generate?'+Object.entries(p).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
-  document.querySelectorAll('.genmsg').forEach(e=>e.textContent='Запрос передан в Obsidian. Когда он сообщит, что вопросы готовы, обнови эту страницу.');
+  document.querySelectorAll('.genmsg').forEach(e=>e.textContent=t('genSent'));
 }
-const scopeBtns=()=>`<button class="len" data-by="0" aria-pressed="${!BEYOND}">По лекциям</button><button class="len" data-by="1" aria-pressed="${BEYOND}">Вне лекций</button>`;
+const scopeBtns=()=>`<button class="len" data-by="0" aria-pressed="${!BEYOND}">${t('genIn')}</button><button class="len" data-by="1" aria-pressed="${BEYOND}">${t('genOut')}</button>`;
 const bindScope=()=>app.querySelectorAll('[data-by]').forEach(b=>b.onclick=()=>{BEYOND=b.dataset.by==='1';ls.set('drill-beyond',BEYOND);
   app.querySelectorAll('[data-by]').forEach(x=>x.setAttribute('aria-pressed',(x.dataset.by==='1')===BEYOND));});
 const cut=a=>LEN==='all'?a:a.slice(0,LEN);
 
 const triSel=document.getElementById('tri');
-triSel.innerHTML=tris.map(t=>`<option value="${t}">${esc(BANK.trimesters[t].label||t)}</option>`).join('');
+triSel.innerHTML=tris.map(x=>`<option value="${x}">${esc(BANK.trimesters[x].label||x)}</option>`).join('');
 triSel.hidden=tris.length<2;
 triSel.onchange=()=>{tri=triSel.value;ls.set('drill-tri',tri);subj=null;home();};
 
 function header(){
-  triSel.value=tri;
+  triSel.value=tri; document.documentElement.lang=LANG;
+  document.getElementById('langs').innerHTML=Object.keys(U).map(l=>`<button class="len" data-lang="${l}" aria-pressed="${l===LANG}">${l.toUpperCase()}</button>`).join('');
+  document.querySelectorAll('[data-lang]').forEach(b=>b.onclick=()=>{LANG=b.dataset.lang;ls.set('drill-lang',LANG);header();view();});
   const subs=T().subjects, codes=Object.keys(subs);
   if(!subj||!subs[subj]) subj=ls.get('drill-subj:'+tri,codes[0]); if(!subs[subj]) subj=codes[0];
   document.getElementById('eyebrow').textContent=(T().label||tri)+' · offline drill';
   document.getElementById('h1').textContent=S().name;
-  document.getElementById('sub').textContent=`${all().length} вопросов в ${S().modules.length} модулях. Ошибки сохраняются в этом браузере.`;
+  document.getElementById('sub').textContent=t('sub',all().length,S().modules.length);
   document.getElementById('tabs').innerHTML=codes.map(c=>`<button class="tab" role="tab" data-s="${c}" aria-selected="${c===subj}" title="${esc(subs[c].name)}">${esc(c)} <small>${subs[c].modules.reduce((n,m)=>n+m.questions.length,0)}</small></button>`).join('');
   document.querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>{subj=b.dataset.s;ls.set('drill-subj:'+tri,subj);picked.clear();home();});
 }
 
 function home(){
-  run=null; header();
-  const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length;
+  run=null; view=home; header();
+  const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length, algo=qs.filter(q=>q.type).length;
   const byKind={}, byId=new Map(qs.map(q=>[q.id,q])), lost=[...ms].map(i=>byId.get(i)).filter(Boolean);
   // one section per week (lectures, then practice); modules without a week stay grouped by kind: new questions first, the rest last
   const wk=m=>m.kind!=='review'&&Number.isFinite(m.week)?m.week:null, rank=k=>k==='review'?-1:k[0]==='#'?+k.slice(1):1e6;
   S().modules.forEach(m=>(byKind[wk(m)==null?m.kind||'other':'#'+wk(m)]??=[]).push(m));
   const groups=Object.entries(byKind).sort((a,b)=>rank(a[0])-rank(b[0]));
-  const label=k=>k[0]==='#'?'Неделя '+k.slice(1):KIND[k]||k;
-  const name=m=>wk(m)==null?m.title:m.title.replace(new RegExp('^W'+m.week+'\\s+'),'');
-  const fmt=S().format&&S().format.length?`<section class="panel"><div class="eyebrow">Формат экзамена</div><div class="fmt">${S().format.map(r=>`<span class="n">${esc(r[0])}</span><span>${esc(r[1])}</span><span class="p">${esc(r[2]||'')}</span>`).join('')}</div></section>`:'';
+  const label=k=>k[0]==='#'?t('week',k.slice(1)):t(k);
+  const name=m=>wk(m)==null?modTitle(m):modTitle(m).replace(new RegExp('^W'+m.week+'\\s+'),'');
+  const mode=(m,on,h,s,c='')=>`<button class="mode${c}" data-m="${m}" ${on?'':'disabled'}><b>${h}</b><span>${s}</span></button>`;
+  const fm=S().format&&S().format.length?`<section class="panel"><div class="eyebrow">${t('format')}</div><div class="fmt">${S().format.map(r=>`<span class="n">${esc(r[0])}</span><span>${esc(r[1])}</span><span class="p">${esc(r[2]||'')}</span>`).join('')}</div></section>`:'';
   app.innerHTML=`<div style="display:grid;gap:18px">
-  <div class="lens">Вопросов за прогон: ${[10,20,50,'all'].map(n=>`<button class="len" data-len="${n}" aria-pressed="${LEN===n}">${n==='all'?'Все':n}</button>`).join('')}</div>
+  <div class="lens">${t('perRun')} ${[10,20,50,'all'].map(n=>`<button class="len" data-len="${n}" aria-pressed="${LEN===n}">${n==='all'?t('all'):n}</button>`).join('')}</div>
   <div class="modes">
-    <button class="mode primary" data-m="mix"><b>Смешанный прогон</b><span>${LEN==='all'?qs.length:Math.min(LEN,qs.length)} случайных вопросов из всех модулей предмета</span></button>
-    <button class="mode" data-m="star" ${stars?'':'disabled'}><b><span class="star">★</span> Из Moodle</b><span>${stars?stars+' вопросов из реальных тестов и квизов':'Пока нет вопросов из Moodle'}</span></button>
-    <button class="mode" data-m="missed" ${ms.size?'':'disabled'}><b>Мои ошибки</b><span>${ms.size?ms.size+' к исправлению. Верный ответ убирает вопрос.':'Пока пусто. Сюда попадают неверные ответы.'}</span></button>
-    <button class="mode" data-m="picked" ${picked.size?'':'disabled'}><b>Выбранные модули</b><span>${picked.size?picked.size+' мод. · Shift+клик по модулю, чтобы добавить':'Shift+клик по модулям ниже, чтобы собрать свой набор'}</span></button>
-    <button class="mode" data-m="gloss"><b>Шпаргалка</b><span>Все ответы с объяснениями, с поиском</span></button>
+    ${mode('mix',1,t('mix'),t('mixS',LEN==='all'?qs.length:Math.min(LEN,qs.length)),' primary')}
+    ${mode('algo',algo,t('algo'),algo?t('algoS',algo):t('algo0'))}
+    ${mode('missed',ms.size,t('missed'),ms.size?t('missedS',ms.size):t('missed0'))}
+    ${mode('star',stars,'<span class="star">★</span> '+t('moodle'),stars?t('moodleS',stars):t('moodle0'))}
+    ${mode('picked',picked.size,t('picked'),picked.size?t('pickedS',picked.size):t('picked0'))}
+    ${mode('gloss',1,t('gloss'),t('glossS'))}
   </div>
-  ${BANK.vault?`<section class="panel"><div class="eyebrow">Новые вопросы от Gemini</div>
-    <div class="gen">${scopeBtns()}<button class="btn" id="genMiss" ${lost.length?'':'disabled'}>По моим ошибкам${lost.length?' ('+Math.min(12,lost.length)+')':''}</button></div>
-    <div class="gen"><input type="search" id="genTopic" maxlength="200" placeholder="Тема, например: перенос атак" value="${esc(topicText)}"><button class="btn" id="genGo">По теме</button></div>
-    <p class="genmsg">${lost.length>12?'Берутся последние 12 ошибок. ':''}Нужен открытый Obsidian. Вопросы вне лекций не привязаны к материалам курса.</p></section>`:''}
-  ${groups.map(([k,mods])=>`<section class="panel"><div class="eyebrow">${esc(label(k))}</div><div class="topics">${mods.map(m=>`<button class="topic${picked.has(m.id)?' sel':''}" data-mod="${esc(m.id)}"><div>${k[0]==='#'?`<small>${esc(KIND[m.kind]||m.kind)}</small>`:''}${esc(name(m))}</div><span>${m.questions.some(q=>q.star)?'★ ':''}${m.questions.length}</span></button>`).join('')}</div></section>`).join('')}
-  ${fmt}</div>`;
+  ${BANK.vault?`<section class="panel"><div class="eyebrow">${t('genH')}</div>
+    <div class="gen">${scopeBtns()}<button class="btn" id="genMiss" ${lost.length?'':'disabled'}>${t('genMiss')}${lost.length?' ('+Math.min(12,lost.length)+')':''}</button></div>
+    <div class="gen"><input type="search" id="genTopic" maxlength="200" placeholder="${esc(t('genPh'))}" value="${esc(topicText)}"><button class="btn" id="genGo">${t('genTopic')}</button></div>
+    <p class="genmsg">${lost.length>12?t('gen12'):''}${t('genNote')}</p></section>`:''}
+  ${groups.map(([k,mods])=>`<section class="panel"><div class="eyebrow">${esc(label(k))}</div><div class="topics">${mods.map(m=>`<button class="topic${picked.has(m.id)?' sel':''}" data-mod="${esc(m.id)}"><div>${k[0]==='#'?`<small>${esc(t(m.kind))}</small>`:''}${esc(name(m))}</div><span>${m.questions.some(q=>q.star)?'★ ':''}${m.questions.length}</span></button>`).join('')}</div></section>`).join('')}
+  ${fm}</div>`;
   if(BANK.vault){
     bindScope();
     const inp=document.getElementById('genTopic'), go=document.getElementById('genGo');
@@ -240,83 +301,127 @@ function start(m){
   const qs=all(), ms=missed();
   if(m==='gloss') return gloss();
   if(m==='mix') return begin(m,cut(shuffle(qs)));
+  if(m==='algo') return begin(m,cut(shuffle(qs.filter(q=>q.type))));
   if(m==='star') return begin(m,cut(shuffle(qs.filter(q=>q.star))));
   if(m==='missed') return begin(m,cut(shuffle(qs.filter(q=>ms.has(q.id)))));
   if(m==='picked') return begin(m,cut(shuffle(qs.filter(q=>picked.has(q.mod.id)))));
 }
 function begin(m,qs){ if(!qs.length) return; run={m,qs,i:0,ans:[]}; ask(); }
 
+const range=n=>[...Array(n).keys()];
 function ask(){
-  const q=run.qs[run.i];
-  const opts=q.keep?q.options.slice():shuffle(q.options);
-  run.cur={q,opts,done:false};
+  const q=run.qs[run.i], c=run.cur={q,done:false};
+  if(q.type==='mask'){ c.opts=q.blanks.map(b=>shuffle(range(b.options.length))); c.sel=q.blanks.map(()=>null); c.at=0; }
+  else if(q.type==='order'){ do c.opts=shuffle(range(q.steps.length)); while(c.opts.every((x,i)=>x===i)); c.sel=[]; }
+  else c.opts=q.keep?range(q.options.length):shuffle(range(q.options.length));
+  view=draw; draw();
+}
+const full=c=>c.q.type==='mask'?c.sel.every(x=>x!=null):c.sel.length===c.q.steps.length;
+
+// draws the current question from its state, so a language change keeps what was chosen
+function draw(){
+  const c=run.cur, q=c.q, last=run.i+1>=run.qs.length; let body='', keys=0;
+  const btn=(k,mark,html,cls='')=>`<button class="opt${cls}" data-k="${k}" ${c.done?'disabled':''}><span class="k">${mark}</span><span>${html}</span></button>`;
+  if(q.type==='mask'){
+    body=maskHtml(q,b=>{const s=c.sel[b], r=bi(q,b), v=s==null?'':val(q,bopt(q,b,s));
+      if(c.done) return s===r?`<b class="fill ok">${v}</b>`:`<b class="fill no">${v}</b> <b class="fill ok">${val(q,bopt(q,b,r))}</b>`;
+      return `<button class="fill${b===c.at?' at':''}" data-b="${b}">${v||(b+1)+' ____'}</button>`});
+    if(!c.done){ keys=c.opts[c.at].length;
+      body+=`<p class="hint2">${t('maskHint')}</p><div class="opts">${c.opts[c.at].map((o,k)=>btn(k,L[k],val(q,bopt(q,c.at,o)),c.sel[c.at]===o?' sel':'')).join('')}</div>`; }
+  } else if(q.type==='order'){
+    keys=c.opts.length;
+    body=`<p class="hint2">${t('orderHint')}</p><div class="opts">${c.opts.map((o,k)=>{const n=c.sel.indexOf(o);
+      return btn(k,L[k],(n<0?'':`<b class="num">${n+1}</b> `)+fmt(step(q,o)),c.done?(n===o?' right':' wrong'):n<0?'':' sel')}).join('')}</div>`;
+  } else {
+    keys=c.opts.length;
+    body=`<div class="opts">${c.opts.map((o,k)=>btn(k,L[k],fmt(opt(q,o)),c.done?(o===ai(q)?' right':o===c.sel?' wrong':''):'')).join('')}</div>`;
+  }
+  let fb='';
+  if(c.done){
+    const a=run.ans[run.ans.length-1], n=q.type?(q.type==='mask'?c.sel.filter((s,b)=>s===bi(q,b)).length:c.sel.filter((s,i)=>s===i).length):0;
+    const head=a.ok?t('right'):q.type?t('partial',n,c.sel.length)+(q.type==='order'?' '+t('order'):''):t('answer')+' '+fmt(opt(q,ai(q)));
+    fb=`<div class="why"><strong>${head}</strong>${!a.ok&&q.type==='order'?answerHtml(q):''}${fmt(why(q))}${q.src?`<span class="src">${t('src')}${esc(q.src)}</span>`:''}</div>${matBlock(q)}`;
+  }
   app.innerHTML=`<section class="panel">
-    <div class="qhead"><span class="chip">${esc(KIND[q.mod.kind]||q.mod.kind||'')}</span><span class="count">${esc(q.mod.title)} · ${run.i+1} / ${run.qs.length}</span></div>
+    <div class="qhead"><span class="chip">${esc(t(q.mod.kind||'other'))}</span>${has(q)?`<button class="link" id="orig">${t(ORIG?'trans':'orig')}</button>`:''}<span class="count">${esc(modTitle(q.mod))} · ${run.i+1} / ${run.qs.length}</span></div>
     <div class="bar" style="margin-bottom:18px"><i style="width:${run.i/run.qs.length*100}%"></i></div>
-    <p class="qtext">${q.star?'<span class="star" title="Вопрос из Moodle">★</span> ':''}${fmt(q.q)}</p>
-    <div class="opts">${opts.map((o,k)=>`<button class="opt" data-k="${k}"><span class="k">${L[k]}</span><span>${fmt(o)}</span></button>`).join('')}</div>
-    <div id="fb"></div>
-    <div class="row"><span class="hint">Клавиши: A–D или 1–4, затем Enter</span><button class="btn" id="quit">Закончить</button><button class="btn main" id="next" hidden>${run.i+1<run.qs.length?'Дальше':'Результат'}</button></div>
+    <p class="qtext">${q.star?`<span class="star" title="${t('star')}">★</span> `:''}${fmt(qText(q))}</p>
+    ${body}<div id="fb">${fb}</div>
+    <div class="row"><span class="hint">${c.done?'':t('keys',L[keys-1])}</span><button class="btn" id="quit">${t('quit')}</button>${c.done?`<button class="btn main" id="next">${t(last?'result':'next')}</button>`:q.type?`<button class="btn main" id="check" ${full(c)?'':'disabled'}>${t('check')}</button>`:''}</div>
   </section>`;
   app.querySelectorAll('.opt').forEach(b=>b.onclick=()=>pick(+b.dataset.k));
-  document.getElementById('next').onclick=next;
+  app.querySelectorAll('[data-b]').forEach(b=>b.onclick=()=>{c.at=+b.dataset.b;draw()});
   document.getElementById('quit').onclick=finish;
+  const on=(id,f)=>{const e=document.getElementById(id);if(e) e.onclick=f};
+  on('next',next); on('check',()=>grade()); on('orig',()=>{ORIG=!ORIG;ls.set('drill-orig',ORIG);draw()});
+  if(c.done) document.getElementById('next').focus({preventScroll:q.type==='order'});
 }
 
 function matBlock(q){
   const r=q.ref; if(!r) return '';
-  const name=r.file.split('/').pop()+(r.page?` · стр. ${r.page}`:r.cell?` · ячейка ${r.cell}`:r.line?` · строка ${r.line}`:'');
+  const name=r.file.split('/').pop()+(r.page?` · ${t('page')} ${r.page}`:r.cell?` · ${t('cell')} ${r.cell}`:r.line?` · ${t('line')} ${r.line}`:'');
   // the plugin's own link: it opens the page / cell / line and highlights the quote
   const at=['page','cell','line'].filter(k=>r[k]).map(k=>`&${k}=${r[k]}`).join('');
   const uri=/^https?:/.test(r.file)?r.file:BANK.vault?`obsidian://study-source?vault=${encodeURIComponent(BANK.vault)}&file=${encodeURIComponent(r.file)}${at}${r.quote?'&q='+encodeURIComponent((r.find||r.quote).slice(0,400)):''}`:'';
   const text=r.quote?`${r.before?'… '+esc(r.before)+(r.code?'\n':' '):''}<mark>${esc(r.quote)}</mark>${r.after?(r.code?'\n':' ')+esc(r.after)+' …':''}`:r.snippet?esc(r.snippet)+(r.snippet.length>=700?' …':''):'';
-  return `<details class="mat"${r.quote?' open':''}><summary>📖 Материал: ${r.title?`${esc(r.title)} <span class="count">${esc(name)}</span>`:esc(name)}</summary>${text?`<div class="matx${r.code?' code':''}">${text}</div>`:''}${uri?`<a class="link" href="${esc(uri)}">Открыть это место в источнике</a>`:''}</details>`;
+  return `<details class="mat"${r.quote?' open':''}><summary>📖 ${t('mat')}${r.title?`${esc(r.title)} <span class="count">${esc(name)}</span>`:esc(name)}</summary>${text?`<div class="matx${r.code?' code':''}">${text}</div>`:''}${uri?`<a class="link" href="${esc(uri)}">${t('open')}</a>`:''}</details>`;
 }
 function pick(k){
-  const c=run.cur; if(c.done) return; c.done=true;
-  const chosen=c.opts[k], ok=chosen===c.q.answer, ms=missed();
-  run.ans.push({q:c.q,chosen,ok});
-  const w=ls.get(WK(),{}); ms.delete(c.q.id); delete w[c.q.id];
-  if(!ok){ms.add(c.q.id);w[c.q.id]=c.q.options.indexOf(chosen)} ls.set(MK(),[...ms]); ls.set(WK(),w);
-  app.querySelectorAll('.opt').forEach((b,i)=>{b.disabled=true;
-    if(c.opts[i]===c.q.answer) b.classList.add('right'); else if(i===k) b.classList.add('wrong');});
-  document.getElementById('fb').innerHTML=`<div class="why"><strong>${ok?'Верно.':'Ответ: '+fmt(c.q.answer)}</strong>${fmt(c.q.why||'')}${c.q.src?`<span class="src">Источник: ${esc(c.q.src)}</span>`:''}</div>${matBlock(c.q)}`;
-  const n=document.getElementById('next'); n.hidden=false; n.focus();
+  const c=run.cur, q=c.q; if(c.done) return;
+  if(q.type==='mask'){ c.sel[c.at]=c.opts[c.at][k]; const n=c.sel.findIndex(x=>x==null); if(n>=0) c.at=n; draw(); }
+  else if(q.type==='order'){ const o=c.opts[k], i=c.sel.indexOf(o); i<0?c.sel.push(o):c.sel.splice(i,1); draw(); }
+  else { c.sel=c.opts[k]; grade(); }
+}
+function grade(){
+  const c=run.cur, q=c.q, ms=missed(), w=ls.get(WK(),{}); if(c.done||(q.type&&!full(c))) return; c.done=true;
+  const ok=q.type==='mask'?c.sel.every((s,b)=>s===bi(q,b)):q.type==='order'?c.sel.every((s,i)=>s===i):c.sel===ai(q);
+  run.ans.push({q,pick:c.sel,ok});
+  ms.delete(q.id); delete w[q.id];
+  if(!ok){ms.add(q.id);w[q.id]=q.type?c.sel.join('.'):c.sel} ls.set(MK(),[...ms]); ls.set(WK(),w);
+  draw();
 }
 function next(){ run.i++; run.i<run.qs.length?ask():finish(); }
 
 function finish(){
+  view=finish; run.cur=null;
   const a=run.ans, right=a.filter(x=>x.ok).length, wrong=a.filter(x=>!x.ok);
+  const line=x=>x.q.type?`<div class="y2">${pickedHtml(x.q,x.pick)}</div><div class="a">${answerHtml(x.q)}</div>`:`<div><span class="y">${pickedHtml(x.q,x.pick)}</span> → <span class="a">${answerHtml(x.q)}</span></div>`;
   app.innerHTML=`<section class="panel">
-    <div class="eyebrow">Результат</div>
+    <div class="eyebrow">${t('result')}</div>
     <div class="score">${right}<small> / ${a.length}</small></div>
-    <p class="sub">${a.length?Math.round(right/a.length*100)+'% верно':'Нет ответов'}</p>
-    <div class="row" style="justify-content:flex-start">${wrong.length?'<button class="btn main" id="again">Повторить ошибки</button>':''}<button class="btn" id="home">К режимам</button></div>
-    ${wrong.length&&BANK.vault?`<div class="gen">${scopeBtns()}<button class="btn" id="genMiss">Новые вопросы по этим ошибкам</button></div><p class="genmsg"></p>`:''}
-    ${wrong.length?`<div class="review">${wrong.map(x=>`<div class="rv"><div>${fmt(x.q.q)}</div><div><span class="y">${fmt(x.chosen)}</span> → <span class="a">${fmt(x.q.answer)}</span></div><div class="w">${fmt(x.q.why||'')}</div></div>`).join('')}</div>`:''}
+    <p class="sub">${a.length?t('pct',Math.round(right/a.length*100)):t('none')}</p>
+    <div class="row" style="justify-content:flex-start">${wrong.length?`<button class="btn main" id="again">${t('again')}</button>`:''}<button class="btn" id="home">${t('home')}</button></div>
+    ${wrong.length&&BANK.vault?`<div class="gen">${scopeBtns()}<button class="btn" id="genMiss">${t('genThese')}</button></div><p class="genmsg"></p>`:''}
+    ${wrong.length?`<div class="review">${wrong.map(x=>`<div class="rv"><div>${fmt(qText(x.q))}</div>${line(x)}<div class="w">${fmt(why(x.q))}</div></div>`).join('')}</div>`:''}
   </section>`;
   document.getElementById('home').onclick=home;
   if(wrong.length&&BANK.vault){bindScope();document.getElementById('genMiss').onclick=()=>askNew('missed',wrong.map(x=>x.q));}
   const ag=document.getElementById('again'); if(ag) ag.onclick=()=>begin('retry',shuffle(wrong.map(x=>x.q)));
 }
 
+// what search sees: both languages, formulas in readable form (θ, W₁), without sub/superscripts (W1) and as LaTeX
+const plain=s=>String(s??'').replace(TEX,(_,a,b)=>(MATH[(a==null?'D':'I')+(a??b)]||[0,a??b])[1]);
+const hay=q=>q.hay??=(x=>{const p=plain(x);return (p+' '+p.normalize('NFKC')+(p===x?'':' '+x)).toLowerCase()})(
+  [q.q,q.answer,q.why,q.text,...Object.values(q.tr||{}).flatMap(r=>[r.q,r.why,r.text,q.type?r.steps:r.options?.[ai(q)]])].flat().filter(Boolean).join(' '));
+let glossQ='';
 function gloss(){
-  run=null;
-  const qs=all().slice().sort((a,b)=>a.mod.title.localeCompare(b.mod.title));
-  app.innerHTML=`<section class="panel"><div class="qhead"><div class="eyebrow">Шпаргалка · ${qs.length}</div><button class="link" id="home">← Назад</button></div>
-    <input type="search" id="wq" placeholder="Поиск по вопросу, ответу или объяснению"><div class="words" id="wl"></div></section>`;
-  const draw=f=>{const r=qs.filter(q=>hay(q).includes(f));
-    document.getElementById('wl').innerHTML=r.slice(0,400).map(q=>`<div class="word"><div class="count">${esc(q.mod.title)}</div><div>${fmt(q.q)}</div><div><b>${fmt(q.answer)}</b>${q.why?' — '+fmt(q.why):''}</div></div>`).join('')+(r.length>400?`<p class="sub">…ещё ${r.length-400}, уточните поиск</p>`:'')||'<p class="sub">Ничего не найдено.</p>'};
-  draw('');
-  document.getElementById('wq').oninput=e=>draw(e.target.value.toLowerCase().trim());
-  document.getElementById('home').onclick=home;
+  run=null; view=gloss;
+  const qs=all().slice().sort((a,b)=>(a.mod.week??99)-(b.mod.week??99)||a.mod.title.localeCompare(b.mod.title));
+  app.innerHTML=`<section class="panel"><div class="qhead"><div class="eyebrow">${t('gloss')} · ${qs.length}</div><button class="link" id="home">${t('back')}</button></div>
+    <input type="search" id="wq" placeholder="${esc(t('search'))}" value="${esc(glossQ)}"><div class="words" id="wl"></div></section>`;
+  const draw=()=>{const f=glossQ.toLowerCase().trim(), r=qs.filter(q=>hay(q).includes(f));
+    document.getElementById('wl').innerHTML=r.slice(0,400).map(q=>`<div class="word"><div class="count">${esc(modTitle(q.mod))}</div><div>${fmt(qText(q))}</div>${q.type?answerHtml(q)+`<div>${fmt(why(q))}</div>`:`<div><b>${answerHtml(q)}</b>${why(q)?' — '+fmt(why(q)):''}</div>`}</div>`).join('')+(r.length>400?`<p class="sub">${t('more',r.length-400)}</p>`:'')||`<p class="sub">${t('nothing')}</p>`};
+  draw();
+  document.getElementById('wq').oninput=e=>{glossQ=e.target.value;draw()};
+  document.getElementById('home').onclick=()=>{glossQ='';home()};
 }
 
 document.addEventListener('keydown',e=>{
-  if(!run||!run.cur||e.target.tagName==='INPUT') return;
-  const k='abcd'.indexOf(e.key.toLowerCase()), d='1234'.indexOf(e.key);
-  if(!run.cur.done&&(k>-1||d>-1)&&(k>-1?k:d)<run.cur.opts.length){pick(k>-1?k:d);e.preventDefault()}
-  else if(run.cur.done&&e.key==='Enter'&&document.activeElement?.id!=='next'){next();e.preventDefault()}
+  if(!run||!run.cur||e.target.tagName==='INPUT'||e.ctrlKey||e.metaKey||e.altKey) return;
+  const c=run.cur, m=/^(?:Key([A-H])|(?:Digit|Numpad)([1-8]))$/.exec(e.code), k=m?(m[1]?L.indexOf(m[1]):+m[2]-1):-1;   // by key position: works with a Russian layout
+  const n=c.q.type==='mask'?c.opts[c.at].length:c.opts.length;
+  if(!c.done&&k>=0&&k<n){pick(k);e.preventDefault()}
+  else if(e.key==='Enter'&&!['next','check','quit','orig'].includes(document.activeElement?.id)){c.done?next():c.q.type&&grade();e.preventDefault()}
 });
 home();
 </script>

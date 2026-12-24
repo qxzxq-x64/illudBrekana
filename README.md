@@ -12,6 +12,8 @@ An Obsidian plugin that turns a Moodle course into study material inside your va
 - **Weeks.** Each course canvas is split into one canvas per week. Gemini names the weeks that have no topic.
 - **Questions and drill.** Gemini writes multiple-choice test questions for every week. They are collected into a modular question bank and an offline drill (a single HTML file). Each question links back to the exact sentence it came from, and formulas are rendered.
 - **Questions from your mistakes.** From the drill, ask Gemini for new questions on what you got wrong or on any topic, from the lectures or beyond them. A second request solves them without seeing the answers, and mismatches are dropped. Questions beyond the lectures have no source in the course, so trust them less.
+- **Blanks and step order.** Besides multiple choice, the drill has tasks that hide parts of an algorithm, formula or program, and tasks that ask for the steps of a procedure in the right order.
+- **Russian and English.** The drill has a language switch. Gemini translates the questions (formulas and code must stay identical), and the original is one click away. A subject opts out with `"translate": false` in its `_subject.json`.
 - **Semantic search.** A local index built with [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) covers all the materials. It works across Russian and English and needs no API. You can *Ask Gemini* a question: Gemini calls the search as a tool and answers with links to the sources.
 - **Free-tier aware.** One queue spreads the work across the models in the free tier, keeping each model's per-minute and per-day limits. When everything is used up, it waits for the daily reset at midnight Pacific time.
 

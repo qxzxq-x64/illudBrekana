@@ -1,7 +1,7 @@
 {
 	"id": "study-pipeline",
 	"name": "illudBrekana",
-	"version": "2.1.0",
+	"version": "2.2.0",
 	"minAppVersion": "1.8.0",
 	"description": "Moodle → notes → canvases → weeks → question bank → offline drill. Gemini free API reads lectures and writes test questions within the free-tier limits.",
 	"author": "qxzxq",

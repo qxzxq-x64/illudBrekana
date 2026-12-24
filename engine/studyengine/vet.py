@@ -1,6 +1,7 @@
 r"""Checks questions written by Gemini before they enter the bank (called by the plugin, step "vet").
 
-in / out: a JSON file {"questions": [{q, options, answer, why, source: {file, page | cell, quote}}]}
+in / out: a JSON file {"questions": [{q, options, answer, why, source: {file, page | cell, quote}}]}; masks and step orders have a
+"type" (see bank.py)
   * formulas: $...$, $$...$$ and wrongly escaped backslashes are repaired to \( \) and \[ \]; every formula is rendered
     with MathJax; a question whose LaTeX still fails is rejected
   * source: the quote must really be in the file. Found -> ref with the true page / cell. Not found -> the source is
@@ -9,7 +10,7 @@ The file is rewritten as {"questions": [...], "rejected": ["reason", ...], "sour
 """
 import json, os, re
 
-from . import locate, mathtext
+from . import bank, locate, mathtext
 
 LOST = {'\x08': '\\b', '\x0c': '\\f', '\t': '\\t', '\r': '\\r'}          # "\beta" written as "\beta" in JSON becomes <BS>eta
 CODE = re.compile(r'(`[^`]*`|\\\(.+?\\\)|\\\[.+?\\\])', re.S)
@@ -54,13 +55,52 @@ def errors(texts, vault):
     return out
 
 
+def source(out, q, m, known):
+    """out['ref'] = the true place of the quote, when it is really in the file"""
+    s = q.get('source') or {}
+    f = known.get(str(s.get('file') or '').strip().lower())
+    if f:
+        near = next(({k: s[k]} for k in ('page', 'cell') if isinstance(s.get(k), int) and s[k] > 0), None)
+        hit = locate.find_quote(m.src.get(f), s.get('quote'), near)
+        if hit:
+            out['ref'] = m.ref(f, hit[0], hit[1], exact=True)
+
+
+def typed(q, f):
+    """a mask or an order task with every text passed through f"""
+    out = {k: q[k] for k in ('type', 'code') if q.get(k)}
+    code = bool(q.get('code')) and q['type'] == 'mask'
+    same = lambda s: str(s or '').strip('\n')
+    g = same if code else f
+    out.update(q=f(q.get('q')), why=f(q.get('why')))
+    if q['type'] == 'mask':
+        out['text'] = g(q.get('text'))
+        out['blanks'] = [{'options': [g(o) for o in b.get('options') or []], 'answer': g(b.get('answer'))} for b in q.get('blanks') or [] if isinstance(b, dict)]
+    else:
+        out['steps'] = [re.sub(r'^\s*(?:\d+[.)]|[-•])\s+', '', f(s)) for s in q.get('steps') or []]
+    return out
+
+
 def vet(vault, questions):
     m = locate.Matcher(vault)
     known = {f.lower(): f for f in m.course}
     good, rejected, ok, dropped = [], [], 0, 0
-    seen = [repair(x) for q in questions for x in [q.get('q'), q.get('why'), *(q.get('options') or [])]]
+    questions = [q for q in questions if isinstance(q, dict)]
+    seen = [x for q in questions for x in (bank.texts(typed(q, repair)) if q.get('type') in ('mask', 'order') else
+            [repair(x) for x in [q.get('q'), q.get('why'), *(q.get('options') or [])]])]
     errors(seen, vault)                                                 # one MathJax run for the whole batch
     for n, q in enumerate(questions, 1):
+        if q.get('type'):
+            bad = 'unknown type'
+            for f in (repair, lambda s: single(repair(s))) if q['type'] in ('mask', 'order') else ():
+                out = typed(q, f)
+                bad = ('empty question' if not out['q'] else bank.shape_error(out)) or next(iter(errors(bank.texts(out), vault)), None)
+                if not bad:
+                    break
+            if bad:
+                rejected.append(f'q{n}: {bad}'); continue
+            source(out, q, m, known); ok += 'ref' in out; dropped += 'ref' not in out
+            good.append(out); continue
         fields = [q.get('q'), q.get('why'), q.get('answer'), *(q.get('options') or [])]
         bad = None
         for f in (repair, lambda s: single(repair(s))):
@@ -78,14 +118,7 @@ def vet(vault, questions):
         if not text or not answer or not 3 <= len(opts) <= 6 or len(set(opts)) != len(opts):
             rejected.append(f'q{n}: answer is not one of 3-6 different options'); continue
         out = {'q': text, 'options': opts, 'answer': answer, 'why': why}
-        s = q.get('source') or {}
-        f = known.get(str(s.get('file') or '').strip().lower())
-        if f:
-            near = next(({k: s[k]} for k in ('page', 'cell') if isinstance(s.get(k), int) and s[k] > 0), None)
-            segs = m.src.get(f)
-            hit = locate.find_quote(segs, s.get('quote'), near)
-            if hit:
-                out['ref'] = m.ref(f, hit[0], hit[1], exact=True)
+        source(out, q, m, known)
         ok += 'ref' in out
         dropped += 'ref' not in out
         good.append(out)
@@ -99,6 +132,37 @@ def run(vault, path, log=print):
     log(f'vet: {len(res["questions"])} good, {len(res["rejected"])} rejected; sources {res["sources"]["ok"]} confirmed, '
         f'{res["sources"]["dropped"]} dropped')
     for r in res['rejected']:
+        log('  - ' + r)
+    return 0
+
+
+def translations(vault, path, log=print):
+    """check a file {"items": [{hash, original, tr}]} of translations; rewrites it as {"good": {hash: tr}, "rejected": [...]}"""
+    p = os.path.join(vault, path)
+    good, rejected, items = {}, [], json.load(open(p, encoding='utf-8')).get('items') or []
+    for x in items:
+        q, r = x['original'], x.get('tr') or {}
+        code = q.get('code') and q.get('type') == 'mask'
+        keep = lambda s: str(s or '').strip('\n')
+        g = keep if code else repair
+        out = {'q': repair(r.get('q')), 'why': repair(r.get('why'))}
+        try:
+            if q.get('type') == 'mask':
+                out.update(text=g(r.get('text')), blanks=[[g(o) for o in b] for b in r.get('blanks') or []])
+            elif q.get('type') == 'order':
+                out['steps'] = [repair(s) for s in r.get('steps') or []]
+            else:
+                out['options'] = [repair(o) for o in r.get('options') or []]
+            bad = bank.translation_error(q, out)
+        except (TypeError, KeyError, AttributeError) as e:
+            bad = repr(e)
+        if bad:
+            rejected.append(f'{q["q"][:60]}: {bad}')
+        else:
+            good[x['hash']] = out
+    json.dump({'good': good, 'rejected': rejected}, open(p, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    log(f'translation: {len(good)} good, {len(rejected)} rejected')
+    for r in rejected:
         log('  - ' + r)
     return 0
 
