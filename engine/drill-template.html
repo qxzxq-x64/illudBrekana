@@ -79,6 +79,7 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outlin
 .topic{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:9px 12px;text-align:left;font-size:14px;display:flex;justify-content:space-between;gap:8px}
 .topic:hover{border-color:var(--accent)}
 .topic span{font:500 12px var(--f-mono);color:var(--muted);white-space:nowrap}
+.topic small{display:block;font-size:11.5px;color:var(--muted)}
 .topic.sel{border-color:var(--accent);background:var(--accent-soft)}
 .star{color:#c08a00}
 .gen{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
@@ -195,7 +196,12 @@ function home(){
   run=null; header();
   const qs=all(), ms=missed(), stars=qs.filter(q=>q.star).length;
   const byKind={}, byId=new Map(qs.map(q=>[q.id,q])), lost=[...ms].map(i=>byId.get(i)).filter(Boolean);
-  S().modules.forEach(m=>(byKind[m.kind||'other']??=[]).push(m));
+  // one section per week (lectures, then practice); modules without a week stay grouped by kind: new questions first, the rest last
+  const wk=m=>m.kind!=='review'&&Number.isFinite(m.week)?m.week:null, rank=k=>k==='review'?-1:k[0]==='#'?+k.slice(1):1e6;
+  S().modules.forEach(m=>(byKind[wk(m)==null?m.kind||'other':'#'+wk(m)]??=[]).push(m));
+  const groups=Object.entries(byKind).sort((a,b)=>rank(a[0])-rank(b[0]));
+  const label=k=>k[0]==='#'?'Неделя '+k.slice(1):KIND[k]||k;
+  const name=m=>wk(m)==null?m.title:m.title.replace(new RegExp('^W'+m.week+'\\s+'),'');
   const fmt=S().format&&S().format.length?`<section class="panel"><div class="eyebrow">Формат экзамена</div><div class="fmt">${S().format.map(r=>`<span class="n">${esc(r[0])}</span><span>${esc(r[1])}</span><span class="p">${esc(r[2]||'')}</span>`).join('')}</div></section>`:'';
   app.innerHTML=`<div style="display:grid;gap:18px">
   <div class="lens">Вопросов за прогон: ${[10,20,50,'all'].map(n=>`<button class="len" data-len="${n}" aria-pressed="${LEN===n}">${n==='all'?'Все':n}</button>`).join('')}</div>
@@ -210,7 +216,7 @@ function home(){
     <div class="gen">${scopeBtns()}<button class="btn" id="genMiss" ${lost.length?'':'disabled'}>По моим ошибкам${lost.length?' ('+Math.min(12,lost.length)+')':''}</button></div>
     <div class="gen"><input type="search" id="genTopic" maxlength="200" placeholder="Тема, например: перенос атак" value="${esc(topicText)}"><button class="btn" id="genGo">По теме</button></div>
     <p class="genmsg">${lost.length>12?'Берутся последние 12 ошибок. ':''}Нужен открытый Obsidian. Вопросы вне лекций не привязаны к материалам курса.</p></section>`:''}
-  ${Object.entries(byKind).map(([k,mods])=>`<section class="panel"><div class="eyebrow">${esc(KIND[k]||k)}</div><div class="topics">${mods.map(m=>`<button class="topic${picked.has(m.id)?' sel':''}" data-mod="${esc(m.id)}">${esc(m.title)}<span>${m.questions.some(q=>q.star)?'★ ':''}${m.questions.length}</span></button>`).join('')}</div></section>`).join('')}
+  ${groups.map(([k,mods])=>`<section class="panel"><div class="eyebrow">${esc(label(k))}</div><div class="topics">${mods.map(m=>`<button class="topic${picked.has(m.id)?' sel':''}" data-mod="${esc(m.id)}"><div>${k[0]==='#'?`<small>${esc(KIND[m.kind]||m.kind)}</small>`:''}${esc(name(m))}</div><span>${m.questions.some(q=>q.star)?'★ ':''}${m.questions.length}</span></button>`).join('')}</div></section>`).join('')}
   ${fmt}</div>`;
   if(BANK.vault){
     bindScope();
